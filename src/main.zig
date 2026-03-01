@@ -13,17 +13,12 @@ const ws = @import("signaling/websocket.zig");
 const api = @import("signaling/router_api.zig");
 const RoomManager = @import("room/room.zig").RoomManager;
 const rtp_packet = @import("rtp/packet.zig");
+const ServerConfig = @import("utils/config.zig").ServerConfig;
 
 const log = std.log.scoped(.media_server);
 
 pub const std_options: std.Options = .{
     .log_level = .info,
-};
-
-const Config = struct {
-    media_port: u16 = 4000,
-    signaling_port: u16 = 8088,
-    server_ip: []const u8 = "127.0.0.1",
 };
 
 /// Packet classification per RFC 7983
@@ -66,7 +61,7 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const config = Config{};
+    const config = ServerConfig.loadFromFile(allocator, "config.json");
 
     log.info("zig media server starting", .{});
     log.info("  media port:     {d}", .{config.media_port});
@@ -413,6 +408,7 @@ test {
     _ = @import("rtp/seq_manager.zig");
     _ = @import("rtp/nack_generator.zig");
     _ = @import("rtp/transport_cc.zig");
+    _ = @import("rtp/active_speaker.zig");
     _ = @import("sdp/sdp.zig");
     _ = @import("producer/producer.zig");
     _ = @import("consumer/consumer.zig");
@@ -422,4 +418,7 @@ test {
     _ = @import("signaling/websocket.zig");
     _ = @import("signaling/router_api.zig");
     _ = @import("room/room.zig");
+    _ = @import("utils/ring_buffer.zig");
+    _ = @import("utils/allocator.zig");
+    _ = @import("utils/config.zig");
 }
