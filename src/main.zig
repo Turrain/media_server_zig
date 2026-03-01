@@ -412,6 +412,7 @@ test {
     _ = @import("rtp/codecs.zig");
     _ = @import("rtp/seq_manager.zig");
     _ = @import("rtp/nack_generator.zig");
+    _ = @import("rtp/transport_cc.zig");
     _ = @import("sdp/sdp.zig");
     _ = @import("producer/producer.zig");
     _ = @import("consumer/consumer.zig");
