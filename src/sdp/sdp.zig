@@ -32,6 +32,16 @@ pub const SsrcEntry = struct {
     value: []const u8,
 };
 
+pub const RidEntry = struct {
+    id: []const u8,
+    direction: []const u8, // "send" or "recv"
+};
+
+pub const SimulcastLayer = struct {
+    rids: [3]?[]const u8, // up to 3 layers
+    count: u8,
+};
+
 pub const MediaSection = struct {
     media_type: MediaType,
     port: u16,
@@ -47,11 +57,14 @@ pub const MediaSection = struct {
     fmtp: std.ArrayListUnmanaged(FmtpEntry),
     extmap: std.ArrayListUnmanaged(ExtmapEntry),
     ssrcs: std.ArrayListUnmanaged(SsrcEntry),
+    rids: std.ArrayListUnmanaged(RidEntry),
+    simulcast: ?[]const u8, // raw simulcast line value
     rtcp_mux: bool,
 
     pub fn deinit(self: *MediaSection, allocator: std.mem.Allocator) void {
         self.payload_types.deinit(allocator);
         self.rtpmap.deinit(allocator);
+        self.rids.deinit(allocator);
         self.fmtp.deinit(allocator);
         self.extmap.deinit(allocator);
         self.ssrcs.deinit(allocator);
@@ -120,6 +133,8 @@ pub fn parse(allocator: std.mem.Allocator, sdp_text: []const u8) !SessionDescrip
                     .fmtp = .empty,
                     .extmap = .empty,
                     .ssrcs = .empty,
+                    .rids = .empty,
+                    .simulcast = null,
                     .rtcp_mux = false,
                 };
 
@@ -228,6 +243,14 @@ fn parseAttribute(
         if (current_media) |ms| {
             try parseSsrc(allocator, attr_value, ms);
         }
+    } else if (std.mem.eql(u8, attr_name, "rid")) {
+        if (current_media) |ms| {
+            try parseRid(allocator, attr_value, ms);
+        }
+    } else if (std.mem.eql(u8, attr_name, "simulcast")) {
+        if (current_media) |ms| {
+            ms.simulcast = attr_value;
+        }
     }
 }
 
@@ -300,6 +323,18 @@ fn parseSsrc(allocator: std.mem.Allocator, value: []const u8, ms: *MediaSection)
         .ssrc = ssrc,
         .attribute = attr_name,
         .value = attr_value,
+    });
+}
+
+fn parseRid(allocator: std.mem.Allocator, value: []const u8, ms: *MediaSection) !void {
+    // Format: "q send" or "h send" or "f send pt=96"
+    var parts = std.mem.splitScalar(u8, value, ' ');
+    const rid_id = parts.next() orelse return;
+    const direction = parts.next() orelse return;
+
+    try ms.rids.append(allocator, .{
+        .id = rid_id,
+        .direction = direction,
     });
 }
 

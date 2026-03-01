@@ -17,17 +17,30 @@ pub const ProducerStats = struct {
     clock_rate: u32,
 };
 
+/// Simulcast layer info
+pub const SimulcastLayer = struct {
+    ssrc: u32,
+    rid: ?[]const u8, // e.g., "q", "h", "f" or "low", "mid", "high"
+    spatial_layer: u8, // 0=low, 1=mid, 2=high
+    active: bool,
+    stats: ProducerStats,
+};
+
 /// Producer receives RTP from a remote peer and registers with a Router
 pub const Producer = struct {
     id: u32,
     kind: codecs.MediaKind,
-    ssrc: u32,
+    ssrc: u32, // primary SSRC (or first layer for simulcast)
     payload_type: u7,
     clock_rate: u32,
     paused: bool,
     stats: ProducerStats,
     nack_gen: NackGenerator,
     allocator: std.mem.Allocator,
+    // Simulcast support
+    simulcast: bool,
+    layers: [3]?SimulcastLayer, // up to 3 simulcast layers
+    layer_count: u8,
     // Packet history for NACK retransmission (circular buffer)
     packet_history: [256]?PacketHistoryEntry,
     history_index: u8,
@@ -36,6 +49,17 @@ pub const Producer = struct {
         seq: u16,
         data: [1500]u8,
         len: usize,
+    };
+
+    const empty_stats = ProducerStats{
+        .packet_count = 0,
+        .byte_count = 0,
+        .last_seq = 0,
+        .last_timestamp = 0,
+        .jitter = 0,
+        .last_arrival_time = null,
+        .last_rtp_timestamp = null,
+        .clock_rate = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, id: u32, kind: codecs.MediaKind, ssrc: u32, payload_type: u7, clock_rate: u32) Producer {
@@ -58,9 +82,36 @@ pub const Producer = struct {
             },
             .nack_gen = NackGenerator.init(),
             .allocator = allocator,
+            .simulcast = false,
+            .layers = [_]?SimulcastLayer{null} ** 3,
+            .layer_count = 0,
             .packet_history = [_]?PacketHistoryEntry{null} ** 256,
             .history_index = 0,
         };
+    }
+
+    /// Add a simulcast layer to this producer
+    pub fn addSimulcastLayer(self: *Producer, ssrc: u32, rid: ?[]const u8, spatial_layer: u8) void {
+        if (self.layer_count >= 3) return;
+        self.simulcast = true;
+        self.layers[self.layer_count] = SimulcastLayer{
+            .ssrc = ssrc,
+            .rid = rid,
+            .spatial_layer = spatial_layer,
+            .active = true,
+            .stats = empty_stats,
+        };
+        self.layer_count += 1;
+    }
+
+    /// Get the spatial layer index for an SSRC (for simulcast routing)
+    pub fn getLayerBySsrc(self: *const Producer, ssrc: u32) ?u8 {
+        for (0..self.layer_count) |i| {
+            if (self.layers[i]) |layer| {
+                if (layer.ssrc == ssrc) return @intCast(i);
+            }
+        }
+        return null;
     }
 
     pub fn deinit(self: *Producer) void {

@@ -415,6 +415,7 @@ test {
     _ = @import("sdp/sdp.zig");
     _ = @import("producer/producer.zig");
     _ = @import("consumer/consumer.zig");
+    _ = @import("consumer/simulcast_consumer.zig");
     _ = @import("router/router.zig");
     _ = @import("signaling/http_server.zig");
     _ = @import("signaling/websocket.zig");
