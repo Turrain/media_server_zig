@@ -3,6 +3,7 @@ const rtp_packet = @import("../rtp/packet.zig");
 const codecs = @import("../rtp/codecs.zig");
 const SeqManager = @import("../rtp/seq_manager.zig").SeqManager;
 const SimpleConsumer = @import("consumer.zig").SimpleConsumer;
+const SendCallback = @import("consumer.zig").SendCallback;
 
 const log = std.log.scoped(.simulcast_consumer);
 
@@ -25,8 +26,10 @@ pub const SimulcastConsumer = struct {
         mapped_ssrc: u32,
         payload_type: u7,
     ) SimulcastConsumer {
+        var base = SimpleConsumer.init(id, .video, producer_id, mapped_ssrc, payload_type);
+        base.setStatsEnabled(true);
         return .{
-            .base = SimpleConsumer.init(id, .video, producer_id, mapped_ssrc, payload_type),
+            .base = base,
             .current_spatial_layer = 0,
             .preferred_spatial_layer = 2, // default: prefer highest quality
             .target_spatial_layer = 0,
@@ -101,7 +104,7 @@ pub const SimulcastConsumer = struct {
     }
 
     /// Set the send callback (delegates to base consumer)
-    pub fn setSendCallback(self: *SimulcastConsumer, cb: SimpleConsumer.SendCallback, ctx: *anyopaque) void {
+    pub fn setSendCallback(self: *SimulcastConsumer, cb: SendCallback, ctx: *anyopaque) void {
         self.base.setSendCallback(cb, ctx);
     }
 };
@@ -117,7 +120,12 @@ test "simulcast_consumer_basic" {
 }
 
 test "simulcast_consumer_layer_switch" {
+    const TestCtx = struct {
+        fn send(_: []u8, _: *usize, _: *anyopaque) void {}
+    };
+    var dummy_ctx: u8 = 0;
     var sc = SimulcastConsumer.init(1, 10, 0xAAAA, 96);
+    sc.setSendCallback(TestCtx.send, @ptrCast(&dummy_ctx));
 
     // Start forwarding on layer 0
     // Send a VP8 keyframe on layer 0 (bit 0 = 0 means keyframe)

@@ -4,8 +4,6 @@ const codecs = @import("../rtp/codecs.zig");
 const NackGenerator = @import("../rtp/nack_generator.zig").NackGenerator;
 const seq_manager = @import("../rtp/seq_manager.zig");
 
-const log = std.log.scoped(.producer);
-
 pub const ProducerStats = struct {
     packet_count: u64,
     byte_count: u64,
@@ -41,6 +39,12 @@ pub const Producer = struct {
     simulcast: bool,
     layers: [3]?SimulcastLayer, // up to 3 simulcast layers
     layer_count: u8,
+    // Optional loss recovery tracking (NACK + packet history).
+    // Disabled by default until RTCP/NACK feedback path is wired.
+    loss_tracking_enabled: bool,
+    // Optional detailed timing/jitter stats.
+    // Disabled by default to keep RTP hot-path lightweight.
+    detailed_stats_enabled: bool,
     // Packet history for NACK retransmission (circular buffer)
     packet_history: [256]?PacketHistoryEntry,
     history_index: u8,
@@ -85,9 +89,19 @@ pub const Producer = struct {
             .simulcast = false,
             .layers = [_]?SimulcastLayer{null} ** 3,
             .layer_count = 0,
+            .loss_tracking_enabled = false,
+            .detailed_stats_enabled = false,
             .packet_history = [_]?PacketHistoryEntry{null} ** 256,
             .history_index = 0,
         };
+    }
+
+    pub fn setLossTracking(self: *Producer, enabled: bool) void {
+        self.loss_tracking_enabled = enabled;
+    }
+
+    pub fn setDetailedStats(self: *Producer, enabled: bool) void {
+        self.detailed_stats_enabled = enabled;
     }
 
     /// Add a simulcast layer to this producer
@@ -119,7 +133,7 @@ pub const Producer = struct {
     }
 
     /// Process an incoming RTP packet
-    pub fn receiveRtpPacket(self: *Producer, pkt: *const rtp_packet.Packet) !void {
+    pub fn receiveRtpPacket(self: *Producer, pkt: *const rtp_packet.Packet) void {
         if (self.paused) return;
 
         const seq = pkt.header.sequence_number;
@@ -131,26 +145,29 @@ pub const Producer = struct {
         self.stats.last_seq = seq;
         self.stats.last_timestamp = ts;
 
-        // Jitter calculation (RFC 3550 A.8)
-        const now = std.time.nanoTimestamp();
-        if (self.stats.last_arrival_time) |last_time| {
-            if (self.stats.last_rtp_timestamp) |last_ts| {
-                const arrival_diff_ns = now - last_time;
-                const arrival_diff_s: f64 = @as(f64, @floatFromInt(arrival_diff_ns)) / 1_000_000_000.0;
-                const rtp_diff_ticks: f64 = @floatFromInt(@as(i64, @intCast(ts)) - @as(i64, @intCast(last_ts)));
-                const rtp_diff_s = rtp_diff_ticks / @as(f64, @floatFromInt(self.clock_rate));
-                const d = @abs(arrival_diff_s - rtp_diff_s) * @as(f64, @floatFromInt(self.clock_rate));
-                self.stats.jitter += (d - self.stats.jitter) / 16.0;
+        if (self.detailed_stats_enabled) {
+            // Jitter calculation (RFC 3550 A.8)
+            const now = std.time.nanoTimestamp();
+            if (self.stats.last_arrival_time) |last_time| {
+                if (self.stats.last_rtp_timestamp) |last_ts| {
+                    const arrival_diff_ns = now - last_time;
+                    const arrival_diff_s: f64 = @as(f64, @floatFromInt(arrival_diff_ns)) / 1_000_000_000.0;
+                    const rtp_diff_ticks: f64 = @floatFromInt(@as(i64, @intCast(ts)) - @as(i64, @intCast(last_ts)));
+                    const rtp_diff_s = rtp_diff_ticks / @as(f64, @floatFromInt(self.clock_rate));
+                    const d = @abs(arrival_diff_s - rtp_diff_s) * @as(f64, @floatFromInt(self.clock_rate));
+                    self.stats.jitter += (d - self.stats.jitter) / 16.0;
+                }
             }
+            self.stats.last_arrival_time = now;
+            self.stats.last_rtp_timestamp = ts;
         }
-        self.stats.last_arrival_time = now;
-        self.stats.last_rtp_timestamp = ts;
 
-        // Track for NACK generation
-        try self.nack_gen.processSeq(self.allocator, seq);
-
-        // Store in packet history for retransmission
-        self.storePacket(seq, pkt.buffer);
+        if (self.loss_tracking_enabled) {
+            // Track for NACK generation
+            self.nack_gen.processSeq(self.allocator, seq) catch return;
+            // Store in packet history for retransmission
+            self.storePacket(seq, pkt.buffer);
+        }
     }
 
     fn storePacket(self: *Producer, seq: u16, data: []const u8) void {
@@ -200,7 +217,7 @@ test "producer_receive_rtp" {
     };
 
     var pkt = try rtp_packet.Packet.parse(&buf);
-    try producer.receiveRtpPacket(&pkt);
+    producer.receiveRtpPacket(&pkt);
 
     try std.testing.expectEqual(@as(u64, 1), producer.stats.packet_count);
     try std.testing.expectEqual(@as(u16, 1), producer.stats.last_seq);
@@ -209,6 +226,7 @@ test "producer_receive_rtp" {
 test "producer_packet_history" {
     var producer = Producer.init(std.testing.allocator, 1, .audio, 0x11, 111, 48000);
     defer producer.deinit();
+    producer.setLossTracking(true);
 
     var buf = [_]u8{
         0x80, 111,
@@ -219,7 +237,7 @@ test "producer_packet_history" {
     };
 
     var pkt = try rtp_packet.Packet.parse(&buf);
-    try producer.receiveRtpPacket(&pkt);
+    producer.receiveRtpPacket(&pkt);
 
     const hist = producer.getPacketFromHistory(10);
     try std.testing.expect(hist != null);

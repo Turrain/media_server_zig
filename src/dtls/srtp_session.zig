@@ -7,6 +7,7 @@ const log = std.log.scoped(.srtp);
 
 pub const SrtpSession = struct {
     session: srtp.srtp_t,
+    key_buf: []u8,
 
     /// Create an SRTP session from DTLS keying material
     /// is_inbound: true for decrypting incoming packets, false for encrypting outgoing
@@ -18,7 +19,8 @@ pub const SrtpSession = struct {
         srtp.srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
 
         // Build the key: key(16) + salt(14) = 30 bytes
-        var key_buf: [30]u8 = undefined;
+        const key_buf = try std.heap.c_allocator.alloc(u8, 30);
+        errdefer std.heap.c_allocator.free(key_buf);
         if (is_inbound) {
             @memcpy(key_buf[0..16], &keying.client_write_key);
             @memcpy(key_buf[16..30], &keying.client_write_salt);
@@ -27,7 +29,7 @@ pub const SrtpSession = struct {
             @memcpy(key_buf[16..30], &keying.server_write_salt);
         }
 
-        policy.key = &key_buf;
+        policy.key = key_buf.ptr;
         policy.ssrc.type = if (is_inbound) srtp.ssrc_any_inbound else srtp.ssrc_any_outbound;
         policy.ssrc.value = 0;
         policy.next = null;
@@ -40,11 +42,15 @@ pub const SrtpSession = struct {
         }
 
         log.info("SRTP session created (inbound={any})", .{is_inbound});
-        return SrtpSession{ .session = session };
+        return SrtpSession{
+            .session = session,
+            .key_buf = key_buf,
+        };
     }
 
     pub fn deinit(self: *SrtpSession) void {
         _ = srtp.srtp_dealloc(self.session);
+        std.heap.c_allocator.free(self.key_buf);
     }
 
     /// Decrypt an SRTP packet in-place

@@ -1,10 +1,15 @@
 const std = @import("std");
 const http = @import("http_server.zig");
+const static = @import("static_files.zig");
 const RoomManager = @import("../room/room.zig").RoomManager;
 const codecs = @import("../rtp/codecs.zig");
 const sdp = @import("../sdp/sdp.zig");
+const json_helper = @import("../utils/json_helper.zig");
 const DtlsContext = @import("../dtls/dtls_transport.zig").DtlsContext;
 const IceServer = @import("../ice/ice_server.zig").IceServer;
+const peer_transport = @import("../transport/peer_transport.zig");
+const PeerTransport = peer_transport.PeerTransport;
+const ConsumerSendCtx = peer_transport.ConsumerSendCtx;
 
 const log = std.log.scoped(.api);
 
@@ -16,6 +21,10 @@ pub const ApiContext = struct {
     fingerprint: []const u8,
     server_ip: []const u8,
     media_port: u16,
+    peer_transports: *std.AutoHashMapUnmanaged(u64, *PeerTransport),
+    ssrc_room_cache: *std.AutoHashMapUnmanaged(u32, *@import("../room/room.zig").Room),
+    ssrc_miss_cache: *std.AutoHashMapUnmanaged(u32, void),
+    socket_handle: std.posix.socket_t,
 };
 
 /// Route an HTTP request to the appropriate handler
@@ -41,7 +50,8 @@ pub fn handleRequest(
 
     if (req.pathMatches("/rooms/*") and req.method == .GET and
         !req.pathMatches("/rooms/*/peers") and
-        !req.pathMatches("/rooms/*/capabilities"))
+        !req.pathMatches("/rooms/*/capabilities") and
+        !req.pathMatches("/rooms/*/producers"))
     {
         return handleGetRoom(ctx, req, resp_buf);
     }
@@ -50,8 +60,16 @@ pub fn handleRequest(
         return handleJoinRoom(ctx, req, resp_buf);
     }
 
+    if (req.pathMatches("/rooms/*/peers") and req.method == .GET) {
+        return handleListPeers(ctx, req, resp_buf);
+    }
+
     if (req.pathMatches("/rooms/*/peers/*") and req.method == .DELETE) {
         return handleLeaveRoom(ctx, req, resp_buf);
+    }
+
+    if (req.pathMatches("/rooms/*/peers/*") and req.method == .PATCH) {
+        return handleUpdatePeer(ctx, req, resp_buf);
     }
 
     if (req.pathMatches("/rooms/*/peers/*/produce") and req.method == .POST) {
@@ -60,6 +78,10 @@ pub fn handleRequest(
 
     if (req.pathMatches("/rooms/*/peers/*/consume") and req.method == .POST) {
         return handleConsume(ctx, req, resp_buf);
+    }
+
+    if (req.pathMatches("/rooms/*/producers") and req.method == .GET) {
+        return handleListProducers(ctx, req, resp_buf);
     }
 
     if (req.pathMatches("/rooms/*/capabilities") and req.method == .GET) {
@@ -71,16 +93,53 @@ pub fn handleRequest(
         return handleSdpOffer(ctx, req, resp_buf);
     }
 
+    // Static file serving — try exact file first, then SPA fallback
+    if (req.method == .GET) {
+        if (static.serveFile(req.path, resp_buf)) |response| {
+            return response;
+        }
+        // SPA fallback only for extensionless routes.
+        // Asset requests like /_app/chunk.js should remain 404 when missing.
+        if (isSpaRoute(req.path)) {
+            if (static.serveIndex(resp_buf)) |response| {
+                return response;
+            }
+        }
+    }
+
     const resp = http.Response.json(404, "{\"error\":\"not found\"}");
     return resp.serialize(resp_buf);
 }
 
 fn handleCreateRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
-    // Parse room ID from body: {"roomId": "..."}
-    const room_id = extractJsonString(req.body, "roomId") orelse {
+    const fast = json_helper.parseCreateRoomFast(req.body) catch |e| switch (e) {
+        error.FastPathUnsupported => {
+            var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+                const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+                return resp.serialize(resp_buf);
+            };
+            defer json_body.deinit();
+            const room_id = json_body.getString("roomId") orelse {
+                const resp = http.Response.json(400, "{\"error\":\"missing roomId\"}");
+                return resp.serialize(resp_buf);
+            };
+            return finishCreateRoom(ctx, room_id, resp_buf);
+        },
+        else => {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        },
+    };
+
+    const room_id = fast.room_id orelse {
         const resp = http.Response.json(400, "{\"error\":\"missing roomId\"}");
         return resp.serialize(resp_buf);
     };
+
+    return finishCreateRoom(ctx, room_id, resp_buf);
+}
+
+fn finishCreateRoom(ctx: *ApiContext, room_id: []const u8, resp_buf: []u8) ![]const u8 {
 
     _ = ctx.room_mgr.createRoom(room_id) catch {
         const resp = http.Response.json(400, "{\"error\":\"room already exists\"}");
@@ -147,7 +206,33 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
         return resp.serialize(resp_buf);
     };
 
-    const peer_id = extractJsonString(req.body, "peerId") orelse {
+    var peer_id: ?[]const u8 = null;
+    var display_name: ?[]const u8 = null;
+    var join_use_fallback = false;
+    const fast = json_helper.parseJoinRoomFast(req.body) catch |e| switch (e) {
+        error.FastPathUnsupported => blk: {
+            join_use_fallback = true;
+            break :blk json_helper.JoinRoomFast{};
+        },
+        else => {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        },
+    };
+    if (join_use_fallback) {
+        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        };
+        defer json_body.deinit();
+        peer_id = json_body.getString("peerId");
+        display_name = json_body.getString("displayName");
+    } else {
+        peer_id = fast.peer_id;
+        display_name = fast.display_name;
+    }
+
+    const final_peer_id = peer_id orelse {
         const resp = http.Response.json(400, "{\"error\":\"missing peerId\"}");
         return resp.serialize(resp_buf);
     };
@@ -157,8 +242,11 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
         return resp.serialize(resp_buf);
     };
 
-    room.addPeer(peer_id) catch {
-        const resp = http.Response.json(400, "{\"error\":\"failed to add peer\"}");
+    room.addPeerWithName(final_peer_id, display_name) catch |e| {
+        const resp = switch (e) {
+            error.PeerAlreadyExists => http.Response.json(409, "{\"error\":\"peer already in room\"}"),
+            else => http.Response.json(400, "{\"error\":\"failed to add peer\"}"),
+        };
         return resp.serialize(resp_buf);
     };
 
@@ -170,7 +258,7 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
     var stream = std.io.fixedBufferStream(&body_buf);
     const w = stream.writer();
 
-    try w.print("{{\"peerId\":\"{s}\",\"existingProducers\":[", .{peer_id});
+    try w.print("{{\"peerId\":\"{s}\",\"existingProducers\":[", .{final_peer_id});
     for (0..count) |i| {
         if (i > 0) try w.writeAll(",");
         try w.print("{d}", .{prod_ids[i]});
@@ -178,6 +266,47 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
     try w.writeAll("]}");
 
     const resp = http.Response.json(201, stream.getWritten());
+    return resp.serialize(resp_buf);
+}
+
+fn handleListPeers(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
+    const room_id = getPathSegment(req.path, 1) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    const room = ctx.room_mgr.getRoom(room_id) orelse {
+        const resp = http.Response.json(404, "{\"error\":\"room not found\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    var body_buf: [8192]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&body_buf);
+    const w = stream.writer();
+
+    try w.writeAll("{\"peers\":[");
+    var iter = room.peers.iterator();
+    var first = true;
+    while (iter.next()) |entry| {
+        if (!first) try w.writeAll(",");
+        const peer = entry.value_ptr;
+        try w.print(
+            "{{\"id\":\"{s}\",\"displayName\":\"{s}\",\"producers\":{d},\"consumers\":{d},\"handRaised\":{s},\"micEnabled\":{s},\"camEnabled\":{s}}}",
+            .{
+                peer.id,
+                peer.display_name,
+                peer.producer_ids.items.len,
+                peer.consumer_ids.items.len,
+                if (peer.hand_raised) @as([]const u8, "true") else "false",
+                if (peer.mic_enabled) @as([]const u8, "true") else "false",
+                if (peer.cam_enabled) @as([]const u8, "true") else "false",
+            },
+        );
+        first = false;
+    }
+    try w.writeAll("]}");
+
+    const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
 }
 
@@ -197,7 +326,84 @@ fn handleLeaveRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) !
         return resp.serialize(resp_buf);
     };
 
+    // Remove cache entries for this peer's producers before room teardown.
+    var ssrcs: [64]u32 = undefined;
+    var ssrc_count: usize = 0;
+    if (room.peers.getPtr(peer_id)) |peer| {
+        for (peer.producer_ids.items) |prod_id| {
+            if (room.router.getProducer(prod_id)) |producer| {
+                if (ssrc_count < ssrcs.len) {
+                    ssrcs[ssrc_count] = producer.ssrc;
+                    ssrc_count += 1;
+                }
+            }
+        }
+    }
+
     room.removePeer(peer_id);
+    for (0..ssrc_count) |i| {
+        _ = ctx.ssrc_room_cache.remove(ssrcs[i]);
+        _ = ctx.ssrc_miss_cache.remove(ssrcs[i]);
+    }
+    cleanupPeerTransportsForPeer(ctx, peer_id);
+
+    const resp = http.Response.json(200, "{\"ok\":true}");
+    return resp.serialize(resp_buf);
+}
+
+fn handleUpdatePeer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
+    const room_id = getPathSegment(req.path, 1) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
+        return resp.serialize(resp_buf);
+    };
+    const peer_id = getPathSegment(req.path, 3) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    const room = ctx.room_mgr.getRoom(room_id) orelse {
+        const resp = http.Response.json(404, "{\"error\":\"room not found\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    var display_name: ?[]const u8 = null;
+    var hand_raised: ?bool = null;
+    var mic_enabled: ?bool = null;
+    var cam_enabled: ?bool = null;
+
+    var update_use_fallback = false;
+    const fast = json_helper.parseUpdatePeerFast(req.body) catch |e| switch (e) {
+        error.FastPathUnsupported => blk: {
+            update_use_fallback = true;
+            break :blk json_helper.UpdatePeerFast{};
+        },
+        else => {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        },
+    };
+
+    if (update_use_fallback) {
+        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        };
+        defer json_body.deinit();
+        display_name = json_body.getString("displayName");
+        hand_raised = json_body.getBool("handRaised");
+        mic_enabled = json_body.getBool("micEnabled");
+        cam_enabled = json_body.getBool("camEnabled");
+    } else {
+        display_name = fast.display_name;
+        hand_raised = fast.hand_raised;
+        mic_enabled = fast.mic_enabled;
+        cam_enabled = fast.cam_enabled;
+    }
+
+    room.updatePeerState(peer_id, display_name, hand_raised, mic_enabled, cam_enabled) catch {
+        const resp = http.Response.json(404, "{\"error\":\"peer not found\"}");
+        return resp.serialize(resp_buf);
+    };
 
     const resp = http.Response.json(200, "{\"ok\":true}");
     return resp.serialize(resp_buf);
@@ -214,7 +420,29 @@ fn handleProduce(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         return resp.serialize(resp_buf);
     };
 
-    const kind_str = extractJsonString(req.body, "kind") orelse "audio";
+    var kind_str: []const u8 = "audio";
+    var produce_use_fallback = false;
+    const fast = json_helper.parseProduceFast(req.body) catch |e| switch (e) {
+        error.FastPathUnsupported => blk: {
+            produce_use_fallback = true;
+            break :blk json_helper.ProduceFast{};
+        },
+        else => {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        },
+    };
+    if (produce_use_fallback) {
+        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        };
+        defer json_body.deinit();
+        kind_str = json_body.getString("kind") orelse "audio";
+    } else if (fast.kind) |s| {
+        kind_str = s;
+    }
+
     const kind: codecs.MediaKind = if (std.mem.eql(u8, kind_str, "video")) .video else .audio;
 
     const room = ctx.room_mgr.getRoom(room_id) orelse {
@@ -230,6 +458,10 @@ fn handleProduce(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         const resp = http.Response.json(400, "{\"error\":\"failed to create producer\"}");
         return resp.serialize(resp_buf);
     };
+    if (room.router.getProducer(prod_id)) |producer| {
+        ctx.ssrc_room_cache.put(ctx.allocator, producer.ssrc, room) catch {};
+        _ = ctx.ssrc_miss_cache.remove(producer.ssrc);
+    }
 
     var body_buf: [256]u8 = undefined;
     const body = std.fmt.bufPrint(&body_buf, "{{\"producerId\":{d}}}", .{prod_id}) catch {
@@ -252,12 +484,31 @@ fn handleConsume(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         return resp.serialize(resp_buf);
     };
 
-    const prod_id_str = extractJsonString(req.body, "producerId") orelse {
-        const resp = http.Response.json(400, "{\"error\":\"missing producerId\"}");
-        return resp.serialize(resp_buf);
+    var prod_id: ?u32 = null;
+    var consume_use_fallback = false;
+    const fast = json_helper.parseConsumeFast(req.body) catch |e| switch (e) {
+        error.FastPathUnsupported => blk: {
+            consume_use_fallback = true;
+            break :blk json_helper.ConsumeFast{};
+        },
+        else => {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        },
     };
-    const prod_id = std.fmt.parseInt(u32, prod_id_str, 10) catch {
-        const resp = http.Response.json(400, "{\"error\":\"invalid producerId\"}");
+    if (consume_use_fallback) {
+        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+            const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+            return resp.serialize(resp_buf);
+        };
+        defer json_body.deinit();
+        prod_id = json_body.getNumberU32("producerId");
+    } else {
+        prod_id = fast.producer_id;
+    }
+
+    const final_prod_id = prod_id orelse {
+        const resp = http.Response.json(400, "{\"error\":\"missing producerId\"}");
         return resp.serialize(resp_buf);
     };
 
@@ -266,18 +517,39 @@ fn handleConsume(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         return resp.serialize(resp_buf);
     };
 
-    const producer = room.router.getProducer(prod_id) orelse {
+    const producer = room.router.getProducer(final_prod_id) orelse {
         const resp = http.Response.json(404, "{\"error\":\"producer not found\"}");
         return resp.serialize(resp_buf);
     };
 
-    const cons_id = room.createConsumer(peer_id, prod_id, producer.kind, producer.payload_type) catch {
+    const cons_id = room.createConsumer(peer_id, final_prod_id, producer.kind, producer.payload_type) catch {
         const resp = http.Response.json(400, "{\"error\":\"failed to create consumer\"}");
         return resp.serialize(resp_buf);
     };
 
-    var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{\"consumerId\":{d}}}", .{cons_id}) catch {
+    const source_peer_id = room.producer_owner.get(final_prod_id) orelse "";
+    var source_display_name: []const u8 = source_peer_id;
+    if (source_peer_id.len > 0) {
+        if (room.peers.getPtr(source_peer_id)) |owner_peer| {
+            source_display_name = owner_peer.display_name;
+        }
+    }
+
+    // Wire consumer callback if the consuming peer already has a bound transport
+    wireConsumerIfTransportBound(ctx, room, peer_id, cons_id);
+
+    var body_buf: [512]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "{{\"consumerId\":{d},\"producerId\":{d},\"kind\":\"{s}\",\"sourcePeerId\":\"{s}\",\"sourceDisplayName\":\"{s}\"}}",
+        .{
+            cons_id,
+            final_prod_id,
+            if (producer.kind == .audio) @as([]const u8, "audio") else "video",
+            source_peer_id,
+            source_display_name,
+        },
+    ) catch {
         const resp = http.Response.json(500, "{\"error\":\"internal error\"}");
         return resp.serialize(resp_buf);
     };
@@ -308,10 +580,79 @@ fn handleGetCapabilities(ctx: *ApiContext, resp_buf: []u8) ![]const u8 {
     return resp.serialize(resp_buf);
 }
 
+fn handleListProducers(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
+    const room_id = getPathSegment(req.path, 1) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    const room = ctx.room_mgr.getRoom(room_id) orelse {
+        const resp = http.Response.json(404, "{\"error\":\"room not found\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    var prod_ids: [64]u32 = undefined;
+    const count = room.getAllProducerIds(&prod_ids);
+
+    var body_buf: [4096]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&body_buf);
+    const w = stream.writer();
+
+    try w.writeAll("{\"producers\":[");
+    for (0..count) |i| {
+        if (i > 0) try w.writeAll(",");
+        try w.print("{d}", .{prod_ids[i]});
+    }
+    try w.writeAll("],\"details\":[");
+    var first_detail = true;
+    for (0..count) |i| {
+        const prod_id = prod_ids[i];
+        const producer = room.router.getProducer(prod_id) orelse continue;
+        if (!first_detail) try w.writeAll(",");
+        const owner_peer_id = room.producer_owner.get(prod_id) orelse "";
+        var owner_name: []const u8 = owner_peer_id;
+        if (owner_peer_id.len > 0) {
+            if (room.peers.getPtr(owner_peer_id)) |owner_peer| {
+                owner_name = owner_peer.display_name;
+            }
+        }
+        try w.print(
+            "{{\"id\":{d},\"kind\":\"{s}\",\"peerId\":\"{s}\",\"displayName\":\"{s}\"}}",
+            .{
+                prod_id,
+                if (producer.kind == .audio) @as([]const u8, "audio") else "video",
+                owner_peer_id,
+                owner_name,
+            },
+        );
+        first_detail = false;
+    }
+    try w.writeAll("]}");
+
+    const resp = http.Response.json(200, stream.getWritten());
+    return resp.serialize(resp_buf);
+}
+
 fn handleSdpOffer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
-    // Parse SDP offer from request body
-    const sdp_text = extractJsonString(req.body, "sdp") orelse {
+    var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+        const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
+        return resp.serialize(resp_buf);
+    };
+    defer json_body.deinit();
+
+    const sdp_text = json_body.getString("sdp") orelse {
         const resp = http.Response.json(400, "{\"error\":\"missing sdp\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    // Extract peer_id from URL: /rooms/*/peers/*/sdp/offer
+    const peer_id = getPathSegment(req.path, 3) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
+        return resp.serialize(resp_buf);
+    };
+
+    const room_id = getPathSegment(req.path, 1) orelse {
+        const resp = http.Response.json(400, "{\"error\":\"invalid path\"}");
         return resp.serialize(resp_buf);
     };
 
@@ -320,6 +661,54 @@ fn handleSdpOffer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
         return resp.serialize(resp_buf);
     };
     defer offer.deinit();
+
+    // Extract browser SSRCs from offer and remap producers
+    const room = ctx.room_mgr.getRoom(room_id);
+    if (room) |r| {
+        const peer = r.peers.getPtr(peer_id);
+        if (peer) |p| {
+            var audio_idx: usize = 0;
+            var video_idx: usize = 0;
+            for (offer.media_sections.items) |*ms| {
+                if (ms.ssrcs.items.len == 0) continue;
+                const browser_ssrc = ms.ssrcs.items[0].ssrc;
+
+                // Match to producer by kind order
+                for (p.producer_ids.items) |prod_id| {
+                    const producer = r.router.getProducer(prod_id) orelse continue;
+                    if (ms.media_type == .audio and producer.kind == .audio) {
+                        if (audio_idx == 0) {
+                            const old_ssrc = producer.ssrc;
+                            r.remapProducerSsrc(prod_id, browser_ssrc) catch |e| {
+                                log.warn("failed to remap audio producer {d}: {any}", .{ prod_id, e });
+                            };
+                            _ = ctx.ssrc_room_cache.remove(old_ssrc);
+                            _ = ctx.ssrc_miss_cache.remove(old_ssrc);
+                            ctx.ssrc_room_cache.put(ctx.allocator, browser_ssrc, r) catch {};
+                            _ = ctx.ssrc_miss_cache.remove(browser_ssrc);
+                            log.info("remapped audio producer {d} to browser ssrc {d}", .{ prod_id, browser_ssrc });
+                            audio_idx += 1;
+                            break;
+                        }
+                    } else if (ms.media_type == .video and producer.kind == .video) {
+                        if (video_idx == 0) {
+                            const old_ssrc = producer.ssrc;
+                            r.remapProducerSsrc(prod_id, browser_ssrc) catch |e| {
+                                log.warn("failed to remap video producer {d}: {any}", .{ prod_id, e });
+                            };
+                            _ = ctx.ssrc_room_cache.remove(old_ssrc);
+                            _ = ctx.ssrc_miss_cache.remove(old_ssrc);
+                            ctx.ssrc_room_cache.put(ctx.allocator, browser_ssrc, r) catch {};
+                            _ = ctx.ssrc_miss_cache.remove(browser_ssrc);
+                            log.info("remapped video producer {d} to browser ssrc {d}", .{ prod_id, browser_ssrc });
+                            video_idx += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Generate SDP answer
     var answer_buf: [8192]u8 = undefined;
@@ -358,18 +747,6 @@ fn handleSdpOffer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
     return resp.serialize(resp_buf);
 }
 
-/// Simple JSON string extractor (no full JSON parser needed for our simple payloads)
-fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
-    // Look for "key":"value" pattern
-    var search_buf: [128]u8 = undefined;
-    const pattern = std.fmt.bufPrint(&search_buf, "\"{s}\":\"", .{key}) catch return null;
-
-    const start = (std.mem.indexOf(u8, json, pattern) orelse return null) + pattern.len;
-    const end = std.mem.indexOf(u8, json[start..], "\"") orelse return null;
-
-    return json[start .. start + end];
-}
-
 /// Get a path segment by index (0-based, splitting on '/')
 fn getPathSegment(path: []const u8, index: usize) ?[]const u8 {
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -382,19 +759,94 @@ fn getPathSegment(path: []const u8, index: usize) ?[]const u8 {
     return null;
 }
 
+fn isSpaRoute(path: []const u8) bool {
+    if (std.mem.eql(u8, path, "/")) return true;
+
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return true;
+    const last_segment = if (slash + 1 < path.len) path[slash + 1 ..] else "";
+    if (last_segment.len == 0) return true;
+
+    return std.mem.indexOfScalar(u8, last_segment, '.') == null;
+}
+
+/// Wire a single consumer's send callback if the consuming peer has an already-bound transport
+fn wireConsumerIfTransportBound(
+    ctx: *ApiContext,
+    room: *@import("../room/room.zig").Room,
+    consuming_peer_id: []const u8,
+    consumer_id: u32,
+) void {
+    // Find the PeerTransport bound to this peer
+    var pt_iter = ctx.peer_transports.iterator();
+    while (pt_iter.next()) |entry| {
+        const pt = entry.value_ptr.*;
+        const bound_id = pt.peer_id orelse continue;
+        if (!std.mem.eql(u8, bound_id, consuming_peer_id)) continue;
+
+        // Found the transport — ensure ConsumerSendCtx exists
+        if (!pt.send_ctx_initialized) {
+            pt.send_ctx = .{
+                .pt = pt,
+                .socket_handle = ctx.socket_handle,
+            };
+            pt.send_ctx_initialized = true;
+        }
+
+        const consumer = room.router.getConsumer(consumer_id) orelse return;
+        consumer.setSendCallback(
+            peer_transport.consumerSendCallback,
+            @ptrCast(&pt.send_ctx),
+        );
+        log.info("wired consumer {d} callback for peer {s} at consume-time", .{ consumer_id, consuming_peer_id });
+        return;
+    }
+}
+
+/// Remove and destroy any transports bound to a leaving peer.
+/// Handles duplicate addr-key mappings that may point at the same transport.
+fn cleanupPeerTransportsForPeer(ctx: *ApiContext, peer_id: []const u8) void {
+    while (true) {
+        var key_to_remove: ?u64 = null;
+        var pt_to_check: ?*PeerTransport = null;
+
+        var iter = ctx.peer_transports.iterator();
+        while (iter.next()) |entry| {
+            const pt = entry.value_ptr.*;
+            const bound = pt.peer_id orelse continue;
+            if (!std.mem.eql(u8, bound, peer_id)) continue;
+            key_to_remove = entry.key_ptr.*;
+            pt_to_check = pt;
+            break;
+        }
+
+        const key = key_to_remove orelse break;
+        const pt = pt_to_check.?;
+        _ = ctx.peer_transports.remove(key);
+
+        var still_mapped = false;
+        var check_iter = ctx.peer_transports.iterator();
+        while (check_iter.next()) |entry| {
+            if (entry.value_ptr.* == pt) {
+                still_mapped = true;
+                break;
+            }
+        }
+        if (!still_mapped) {
+            pt.deinit(ctx.allocator);
+            ctx.allocator.destroy(pt);
+        }
+    }
+}
+
 // --- Tests ---
 
 test "extract_json_string" {
     const json = "{\"roomId\":\"test-123\",\"name\":\"hi\"}";
-    const val = extractJsonString(json, "roomId");
-    try std.testing.expect(val != null);
-    try std.testing.expectEqualStrings("test-123", val.?);
-
-    const name = extractJsonString(json, "name");
-    try std.testing.expect(name != null);
-    try std.testing.expectEqualStrings("hi", name.?);
-
-    try std.testing.expect(extractJsonString(json, "missing") == null);
+    var body = try json_helper.Body.parse(std.testing.allocator, json);
+    defer body.deinit();
+    try std.testing.expectEqualStrings("test-123", body.getString("roomId").?);
+    try std.testing.expectEqualStrings("hi", body.getString("name").?);
+    try std.testing.expect(body.getString("missing") == null);
 }
 
 test "get_path_segment" {
@@ -404,10 +856,24 @@ test "get_path_segment" {
     try std.testing.expect(getPathSegment("/rooms/abc/peers", 5) == null);
 }
 
+test "is_spa_route" {
+    try std.testing.expect(isSpaRoute("/"));
+    try std.testing.expect(isSpaRoute("/room/abc123"));
+    try std.testing.expect(!isSpaRoute("/_app/immutable/chunks/foo.js"));
+    try std.testing.expect(!isSpaRoute("/assets/app.css"));
+}
+
 test "handle_create_room" {
     const allocator = std.testing.allocator;
     var room_mgr = RoomManager.init(allocator);
     defer room_mgr.deinit();
+
+    var pt_map: std.AutoHashMapUnmanaged(u64, *PeerTransport) = .empty;
+    defer pt_map.deinit(allocator);
+    var ssrc_room_cache: std.AutoHashMapUnmanaged(u32, *@import("../room/room.zig").Room) = .empty;
+    defer ssrc_room_cache.deinit(allocator);
+    var ssrc_miss_cache: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer ssrc_miss_cache.deinit(allocator);
 
     var ctx = ApiContext{
         .room_mgr = &room_mgr,
@@ -417,6 +883,10 @@ test "handle_create_room" {
         .fingerprint = "sha-256 AA:BB",
         .server_ip = "127.0.0.1",
         .media_port = 4000,
+        .peer_transports = &pt_map,
+        .ssrc_room_cache = &ssrc_room_cache,
+        .ssrc_miss_cache = &ssrc_miss_cache,
+        .socket_handle = 0,
     };
 
     const raw = "POST /rooms HTTP/1.1\r\nContent-Length: 22\r\n\r\n{\"roomId\":\"my-room-1\"}";
@@ -428,4 +898,96 @@ test "handle_create_room" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "201 Created") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "my-room-1") != null);
     try std.testing.expectEqual(@as(usize, 1), room_mgr.roomCount());
+}
+
+test "handle_join_room_duplicate_peer_returns_conflict" {
+    const allocator = std.testing.allocator;
+    var room_mgr = RoomManager.init(allocator);
+    defer room_mgr.deinit();
+
+    _ = try room_mgr.createRoom("r1");
+
+    var pt_map: std.AutoHashMapUnmanaged(u64, *PeerTransport) = .empty;
+    defer pt_map.deinit(allocator);
+    var ssrc_room_cache: std.AutoHashMapUnmanaged(u32, *@import("../room/room.zig").Room) = .empty;
+    defer ssrc_room_cache.deinit(allocator);
+    var ssrc_miss_cache: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer ssrc_miss_cache.deinit(allocator);
+
+    var ctx = ApiContext{
+        .room_mgr = &room_mgr,
+        .allocator = allocator,
+        .ice_ufrag = "u",
+        .ice_pwd = "p",
+        .fingerprint = "f",
+        .server_ip = "127.0.0.1",
+        .media_port = 4000,
+        .peer_transports = &pt_map,
+        .ssrc_room_cache = &ssrc_room_cache,
+        .ssrc_miss_cache = &ssrc_miss_cache,
+        .socket_handle = 0,
+    };
+
+    const req1_raw = "POST /rooms/r1/peers HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"peerId\":\"alice\"}";
+    const req2_raw = "POST /rooms/r1/peers HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"peerId\":\"alice\"}";
+
+    const req1 = http.parseRequest(req1_raw).?;
+    const req2 = http.parseRequest(req2_raw).?;
+
+    var resp_buf: [4096]u8 = undefined;
+    const first = try handleRequest(&ctx, &req1.request, &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, first, "201 Created") != null);
+
+    const second = try handleRequest(&ctx, &req2.request, &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, second, "409 Conflict") != null);
+}
+
+test "cleanup_peer_transports_for_peer_removes_all_mappings" {
+    const allocator = std.testing.allocator;
+
+    var room_mgr = RoomManager.init(allocator);
+    defer room_mgr.deinit();
+
+    var pt_map: std.AutoHashMapUnmanaged(u64, *PeerTransport) = .empty;
+    defer pt_map.deinit(allocator);
+    var ssrc_room_cache: std.AutoHashMapUnmanaged(u32, *@import("../room/room.zig").Room) = .empty;
+    defer ssrc_room_cache.deinit(allocator);
+    var ssrc_miss_cache: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer ssrc_miss_cache.deinit(allocator);
+
+    const pt1 = try allocator.create(PeerTransport);
+    pt1.* = PeerTransport.init(undefined, 0);
+    pt1.peer_id = "alice";
+    try pt_map.put(allocator, 1, pt1);
+    try pt_map.put(allocator, 2, pt1); // duplicate key mapping for same transport
+
+    const pt2 = try allocator.create(PeerTransport);
+    pt2.* = PeerTransport.init(undefined, 0);
+    pt2.peer_id = "bob";
+    try pt_map.put(allocator, 3, pt2);
+
+    var ctx = ApiContext{
+        .room_mgr = &room_mgr,
+        .allocator = allocator,
+        .ice_ufrag = "u",
+        .ice_pwd = "p",
+        .fingerprint = "f",
+        .server_ip = "127.0.0.1",
+        .media_port = 4000,
+        .peer_transports = &pt_map,
+        .ssrc_room_cache = &ssrc_room_cache,
+        .ssrc_miss_cache = &ssrc_miss_cache,
+        .socket_handle = 0,
+    };
+
+    cleanupPeerTransportsForPeer(&ctx, "alice");
+
+    try std.testing.expectEqual(@as(usize, 1), pt_map.count());
+    try std.testing.expect(pt_map.get(1) == null);
+    try std.testing.expect(pt_map.get(2) == null);
+    try std.testing.expect(pt_map.get(3) == pt2);
+
+    pt2.deinit(allocator);
+    allocator.destroy(pt2);
+    _ = pt_map.remove(3);
 }

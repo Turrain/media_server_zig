@@ -403,6 +403,7 @@ pub fn generateAnswer(
 
         // ICE candidate
         try w.print("a=candidate:1 1 udp 2130706431 {s} {d} typ host\r\n", .{ server_ip, server_port });
+        try w.writeAll("a=end-of-candidates\r\n");
 
         // Mid
         if (ms.mid) |mid| {

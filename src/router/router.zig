@@ -6,6 +6,8 @@ const SimulcastConsumer = @import("../consumer/simulcast_consumer.zig").Simulcas
 const codecs = @import("../rtp/codecs.zig");
 
 const log = std.log.scoped(.router);
+const SimpleConsumerList = std.ArrayListUnmanaged(*SimpleConsumer);
+const SimulcastConsumerList = std.ArrayListUnmanaged(*SimulcastConsumer);
 
 /// Router is the core SFU routing component.
 /// It maintains a mapping of SSRCs to Producers and routes RTP packets
@@ -16,17 +18,24 @@ pub const Router = struct {
     // SSRC -> Producer lookup
     ssrc_to_producer: std.AutoHashMapUnmanaged(u32, *Producer),
     // Producer ID -> list of subscribed consumers
-    producer_consumers: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(*SimpleConsumer)),
+    producer_consumers: std.AutoHashMapUnmanaged(u32, *SimpleConsumerList),
+    producer_consumer_index: std.ArrayListUnmanaged(?*SimpleConsumerList),
     // All producers by ID
     producers: std.AutoHashMapUnmanaged(u32, *Producer),
     // All consumers by ID
     consumers: std.AutoHashMapUnmanaged(u32, *SimpleConsumer),
     // Simulcast consumers
     simulcast_consumers: std.AutoHashMapUnmanaged(u32, *SimulcastConsumer),
-    producer_simulcast_consumers: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(*SimulcastConsumer)),
+    producer_simulcast_consumers: std.AutoHashMapUnmanaged(u32, *SimulcastConsumerList),
+    producer_simulcast_index: std.ArrayListUnmanaged(?*SimulcastConsumerList),
+    producer_has_simulcast_subs: std.ArrayListUnmanaged(bool),
     // ID counters
     next_producer_id: u32,
     next_consumer_id: u32,
+    // Tiny hot cache for SSRC->Producer (cuts hash lookups on steady flows)
+    ssrc_cache_keys: [2]u32,
+    ssrc_cache_vals: [2]?*Producer,
+    ssrc_cache_insert: u1,
 
     pub fn init(allocator: std.mem.Allocator, id: u32) Router {
         return .{
@@ -34,12 +43,18 @@ pub const Router = struct {
             .allocator = allocator,
             .ssrc_to_producer = .empty,
             .producer_consumers = .empty,
+            .producer_consumer_index = .empty,
             .producers = .empty,
             .consumers = .empty,
             .simulcast_consumers = .empty,
             .producer_simulcast_consumers = .empty,
+            .producer_simulcast_index = .empty,
+            .producer_has_simulcast_subs = .empty,
             .next_producer_id = 1,
             .next_consumer_id = 1,
+            .ssrc_cache_keys = [_]u32{ 0, 0 },
+            .ssrc_cache_vals = [_]?*Producer{ null, null },
+            .ssrc_cache_insert = 0,
         };
     }
 
@@ -47,9 +62,12 @@ pub const Router = struct {
         // Clean up consumer lists
         var pc_iter = self.producer_consumers.iterator();
         while (pc_iter.next()) |entry| {
-            entry.value_ptr.deinit(self.allocator);
+            const list = entry.value_ptr.*;
+            list.deinit(self.allocator);
+            self.allocator.destroy(list);
         }
         self.producer_consumers.deinit(self.allocator);
+        self.producer_consumer_index.deinit(self.allocator);
 
         // Clean up producers
         var prod_iter = self.producers.iterator();
@@ -62,9 +80,13 @@ pub const Router = struct {
         // Clean up simulcast consumer lists
         var psc_iter = self.producer_simulcast_consumers.iterator();
         while (psc_iter.next()) |entry| {
-            entry.value_ptr.deinit(self.allocator);
+            const list = entry.value_ptr.*;
+            list.deinit(self.allocator);
+            self.allocator.destroy(list);
         }
         self.producer_simulcast_consumers.deinit(self.allocator);
+        self.producer_simulcast_index.deinit(self.allocator);
+        self.producer_has_simulcast_subs.deinit(self.allocator);
 
         // Clean up simulcast consumers
         var sc_iter = self.simulcast_consumers.iterator();
@@ -96,10 +118,19 @@ pub const Router = struct {
 
         const producer = try self.allocator.create(Producer);
         producer.* = Producer.init(self.allocator, id, kind, ssrc, payload_type, clock_rate);
+        errdefer self.allocator.destroy(producer);
+
+        const consumer_list = try self.allocator.create(SimpleConsumerList);
+        errdefer self.allocator.destroy(consumer_list);
+        consumer_list.* = .empty;
 
         try self.producers.put(self.allocator, id, producer);
         try self.ssrc_to_producer.put(self.allocator, ssrc, producer);
-        try self.producer_consumers.put(self.allocator, id, .empty);
+        try self.producer_consumers.put(self.allocator, id, consumer_list);
+        try self.ensureProducerConsumerIndex(id);
+        self.producer_consumer_index.items[id] = consumer_list;
+        try self.ensureProducerSimulcastFlag(id);
+        self.producer_has_simulcast_subs.items[id] = false;
 
         log.info("router {d}: created producer {d} (ssrc={d}, pt={d}, kind={s})", .{
             self.id,
@@ -134,7 +165,7 @@ pub const Router = struct {
         try self.consumers.put(self.allocator, id, consumer);
 
         // Add to producer's consumer list
-        const consumer_list = self.producer_consumers.getPtr(producer_id) orelse return error.ProducerNotFound;
+        const consumer_list = self.getProducerConsumerList(producer_id) orelse return error.ProducerNotFound;
         try consumer_list.append(self.allocator, consumer);
 
         log.info("router {d}: created consumer {d} for producer {d} (ssrc={d})", .{
@@ -144,35 +175,86 @@ pub const Router = struct {
         return consumer;
     }
 
-    /// Route an RTP packet: find the Producer by SSRC, update stats, forward to Consumers
-    pub fn routeRtpPacket(self: *Router, pkt: *rtp_packet.Packet) void {
-        const producer = self.ssrc_to_producer.get(pkt.header.ssrc) orelse return;
+    /// Route an RTP packet: find the Producer by SSRC, update stats, forward to Consumers.
+    /// Returns true when a producer was found and processed, false otherwise.
+    pub fn routeRtpPacket(self: *Router, pkt: *rtp_packet.Packet) bool {
+        const producer = self.findProducerBySsrcCached(pkt.header.ssrc) orelse return false;
 
         // Determine simulcast layer if applicable
-        const spatial_layer: ?u8 = if (producer.simulcast)
+        const has_simulcast_subs = self.producerHasSimulcastSubs(producer.id);
+        const spatial_layer: ?u8 = if (has_simulcast_subs and producer.simulcast)
             producer.getLayerBySsrc(pkt.header.ssrc)
         else
             null;
 
-        // Let the producer process it (stats, NACK tracking)
-        producer.receiveRtpPacket(pkt) catch |e| {
-            log.warn("producer {d} receive error: {any}", .{ producer.id, e });
-            return;
-        };
+        // Let the producer process it (stats, optional NACK tracking)
+        producer.receiveRtpPacket(pkt);
 
-        // Forward to all consumers subscribed to this producer
-        const consumer_list = self.producer_consumers.get(producer.id) orelse return;
-        for (consumer_list.items) |consumer| {
-            consumer.sendRtpPacket(pkt);
+        // Forward to all consumers subscribed to this producer (indexed hot path).
+        if (producer.id < self.producer_consumer_index.items.len) {
+            if (self.producer_consumer_index.items[producer.id]) |consumer_list| {
+                for (consumer_list.items) |consumer| {
+                    consumer.sendRtpPacket(pkt);
+                }
+            }
         }
 
         // Also forward to simulcast consumers with layer info
         if (spatial_layer) |layer| {
-            const sc_list = self.producer_simulcast_consumers.get(producer.id) orelse return;
-            for (sc_list.items) |sc| {
-                sc.sendLayeredRtpPacket(pkt, layer);
+            if (producer.id < self.producer_simulcast_index.items.len) {
+                if (self.producer_simulcast_index.items[producer.id]) |sc_list| {
+                    for (sc_list.items) |sc| {
+                        sc.sendLayeredRtpPacket(pkt, layer);
+                    }
+                }
             }
         }
+
+        return true;
+    }
+
+    fn findProducerBySsrcCached(self: *Router, ssrc: u32) ?*Producer {
+        inline for (0..2) |i| {
+            if (self.ssrc_cache_vals[i]) |p| {
+                if (self.ssrc_cache_keys[i] == ssrc) return p;
+            }
+        }
+
+        const producer = self.ssrc_to_producer.get(ssrc) orelse return null;
+        const slot: usize = self.ssrc_cache_insert;
+        self.ssrc_cache_keys[slot] = ssrc;
+        self.ssrc_cache_vals[slot] = producer;
+        self.ssrc_cache_insert +%= 1;
+        return producer;
+    }
+
+    /// Remap a producer's SSRC: remove old mapping, update producer, add new mapping.
+    /// Used when the browser's actual SSRC differs from the server-assigned one.
+    pub fn remapProducerSsrc(self: *Router, producer_id: u32, new_ssrc: u32) !void {
+        const producer = self.producers.get(producer_id) orelse return error.ProducerNotFound;
+        const old_ssrc = producer.ssrc;
+
+        // Remove old SSRC mapping
+        _ = self.ssrc_to_producer.remove(old_ssrc);
+
+        // Update producer's SSRC
+        producer.ssrc = new_ssrc;
+
+        // Add new mapping
+        try self.ssrc_to_producer.put(self.allocator, new_ssrc, producer);
+
+        // Invalidate old cache entry and refresh with new mapping
+        inline for (0..2) |i| {
+            if (self.ssrc_cache_vals[i] == producer or self.ssrc_cache_keys[i] == old_ssrc) {
+                self.ssrc_cache_vals[i] = null;
+            }
+        }
+        const slot: usize = self.ssrc_cache_insert;
+        self.ssrc_cache_keys[slot] = new_ssrc;
+        self.ssrc_cache_vals[slot] = producer;
+        self.ssrc_cache_insert +%= 1;
+
+        log.info("router {d}: remapped producer {d} ssrc to {d}", .{ self.id, producer_id, new_ssrc });
     }
 
     /// Register additional SSRCs for simulcast layers of a producer
@@ -199,12 +281,19 @@ pub const Router = struct {
 
         try self.simulcast_consumers.put(self.allocator, id, sc);
 
-        // Add to producer's simulcast consumer list
-        const gop = try self.producer_simulcast_consumers.getOrPut(self.allocator, producer_id);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .empty;
+        // Add to producer's simulcast consumer list (direct index fast path)
+        var list = self.getProducerSimulcastList(producer_id);
+        if (list == null) {
+            const created = try self.allocator.create(SimulcastConsumerList);
+            created.* = .empty;
+            try self.producer_simulcast_consumers.put(self.allocator, producer_id, created);
+            try self.ensureProducerSimulcastIndex(producer_id);
+            self.producer_simulcast_index.items[producer_id] = created;
+            list = created;
         }
-        try gop.value_ptr.append(self.allocator, sc);
+        try list.?.append(self.allocator, sc);
+        try self.ensureProducerSimulcastFlag(producer_id);
+        self.producer_has_simulcast_subs.items[producer_id] = true;
 
         log.info("router {d}: created simulcast consumer {d} for producer {d}", .{ self.id, id, producer_id });
         return sc;
@@ -231,16 +320,42 @@ pub const Router = struct {
 
         // Remove SSRC mapping
         _ = self.ssrc_to_producer.remove(producer.ssrc);
+        inline for (0..2) |i| {
+            if (self.ssrc_cache_vals[i] == producer or self.ssrc_cache_keys[i] == producer.ssrc) {
+                self.ssrc_cache_vals[i] = null;
+            }
+        }
 
         // Remove consumer list
-        if (self.producer_consumers.getPtr(producer_id)) |list| {
+        if (self.producer_consumers.get(producer_id)) |list| {
             for (list.items) |consumer| {
                 _ = self.consumers.remove(consumer.id);
                 self.allocator.destroy(consumer);
             }
             list.deinit(self.allocator);
+            self.allocator.destroy(list);
         }
         _ = self.producer_consumers.remove(producer_id);
+        if (producer_id < self.producer_consumer_index.items.len) {
+            self.producer_consumer_index.items[producer_id] = null;
+        }
+
+        // Remove simulcast consumer list and consumers
+        if (self.producer_simulcast_consumers.get(producer_id)) |sc_list| {
+            for (sc_list.items) |sc| {
+                _ = self.simulcast_consumers.remove(sc.base.id);
+                self.allocator.destroy(sc);
+            }
+            sc_list.deinit(self.allocator);
+            self.allocator.destroy(sc_list);
+        }
+        _ = self.producer_simulcast_consumers.remove(producer_id);
+        if (producer_id < self.producer_simulcast_index.items.len) {
+            self.producer_simulcast_index.items[producer_id] = null;
+        }
+        if (producer_id < self.producer_has_simulcast_subs.items.len) {
+            self.producer_has_simulcast_subs.items[producer_id] = false;
+        }
 
         // Remove producer
         producer.deinit();
@@ -255,7 +370,7 @@ pub const Router = struct {
         const consumer = self.consumers.get(consumer_id) orelse return;
 
         // Remove from producer's consumer list
-        if (self.producer_consumers.getPtr(consumer.producer_id)) |list| {
+        if (self.getProducerConsumerList(consumer.producer_id)) |list| {
             var i: usize = 0;
             while (i < list.items.len) {
                 if (list.items[i].id == consumer_id) {
@@ -270,6 +385,43 @@ pub const Router = struct {
         _ = self.consumers.remove(consumer_id);
 
         log.info("router {d}: removed consumer {d}", .{ self.id, consumer_id });
+    }
+
+    fn ensureProducerConsumerIndex(self: *Router, producer_id: u32) !void {
+        if (producer_id < self.producer_consumer_index.items.len) return;
+        const need = producer_id + 1 - self.producer_consumer_index.items.len;
+        try self.producer_consumer_index.appendNTimes(self.allocator, null, need);
+    }
+
+    fn ensureProducerSimulcastIndex(self: *Router, producer_id: u32) !void {
+        if (producer_id < self.producer_simulcast_index.items.len) return;
+        const need = producer_id + 1 - self.producer_simulcast_index.items.len;
+        try self.producer_simulcast_index.appendNTimes(self.allocator, null, need);
+    }
+
+    fn ensureProducerSimulcastFlag(self: *Router, producer_id: u32) !void {
+        if (producer_id < self.producer_has_simulcast_subs.items.len) return;
+        const need = producer_id + 1 - self.producer_has_simulcast_subs.items.len;
+        try self.producer_has_simulcast_subs.appendNTimes(self.allocator, false, need);
+    }
+
+    fn producerHasSimulcastSubs(self: *const Router, producer_id: u32) bool {
+        if (producer_id >= self.producer_has_simulcast_subs.items.len) return false;
+        return self.producer_has_simulcast_subs.items[producer_id];
+    }
+
+    fn getProducerConsumerList(self: *Router, producer_id: u32) ?*SimpleConsumerList {
+        if (producer_id < self.producer_consumer_index.items.len) {
+            if (self.producer_consumer_index.items[producer_id]) |list| return list;
+        }
+        return self.producer_consumers.get(producer_id);
+    }
+
+    fn getProducerSimulcastList(self: *Router, producer_id: u32) ?*SimulcastConsumerList {
+        if (producer_id < self.producer_simulcast_index.items.len) {
+            if (self.producer_simulcast_index.items[producer_id]) |list| return list;
+        }
+        return self.producer_simulcast_consumers.get(producer_id);
     }
 };
 
@@ -314,7 +466,7 @@ test "router_route_rtp_packet" {
     };
 
     var pkt = try rtp_packet.Packet.parse(&buf);
-    router.routeRtpPacket(&pkt);
+    _ = router.routeRtpPacket(&pkt);
 
     // Verify producer received it
     try std.testing.expectEqual(@as(u64, 1), producer.stats.packet_count);

@@ -12,8 +12,12 @@ const http = @import("signaling/http_server.zig");
 const ws = @import("signaling/websocket.zig");
 const api = @import("signaling/router_api.zig");
 const RoomManager = @import("room/room.zig").RoomManager;
+const Room = @import("room/room.zig").Room;
 const rtp_packet = @import("rtp/packet.zig");
 const ServerConfig = @import("utils/config.zig").ServerConfig;
+const peer_transport = @import("transport/peer_transport.zig");
+const PeerTransport = peer_transport.PeerTransport;
+const ConsumerSendCtx = peer_transport.ConsumerSendCtx;
 
 const log = std.log.scoped(.media_server);
 
@@ -41,20 +45,136 @@ const PacketType = enum {
 const ServerContext = struct {
     ice: IceServer,
     dtls_ctx: DtlsContext,
-    dtls_transport: ?DtlsTransport,
-    srtp_recv: ?SrtpSession,
-    srtp_send: ?SrtpSession,
     socket_handle: std.posix.socket_t,
     allocator: std.mem.Allocator,
     src_addr: std.posix.sockaddr.storage,
     addr_len: std.posix.socklen_t,
     room_mgr: RoomManager,
     api_ctx: api.ApiContext,
+    // Per-peer transports keyed by address
+    peer_transports: std.AutoHashMapUnmanaged(u64, *PeerTransport),
+    decrypt_gen: u32,
+    // RTP miss-path hint cache: IPv4 -> most recent addr key
+    ip_hint_map: std.AutoHashMapUnmanaged(u32, u64),
+    ip_hint_last_ip: u32,
+    ip_hint_last_key: u64,
+    ip_hint_last_valid: bool,
+    // Hot-path RTP routing cache: SSRC -> Room
+    ssrc_room_cache: std.AutoHashMapUnmanaged(u32, *Room),
+    // Negative cache for unknown SSRCs to avoid repeated room scans on misses.
+    ssrc_miss_cache: std.AutoHashMapUnmanaged(u32, void),
     // TCP signaling server
     tcp_socket: tardy.Socket,
     fingerprint_str: [256]u8,
     fingerprint_len: usize,
 };
+
+fn deinitPeerTransports(ctx: *ServerContext) void {
+    // Guard against duplicate map entries pointing to the same PeerTransport.
+    var destroyed_ptrs: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer destroyed_ptrs.deinit(ctx.allocator);
+
+    var iter = ctx.peer_transports.iterator();
+    while (iter.next()) |entry| {
+        const pt = entry.value_ptr.*;
+        const pt_addr = @intFromPtr(pt);
+        const gop = destroyed_ptrs.getOrPut(ctx.allocator, pt_addr) catch continue;
+        if (gop.found_existing) continue;
+
+        pt.deinit(ctx.allocator);
+        ctx.allocator.destroy(pt);
+    }
+
+    ctx.peer_transports.deinit(ctx.allocator);
+}
+
+fn routeRtpToRoom(ctx: *ServerContext, pkt: *rtp_packet.Packet) ?*Room {
+    const ssrc = pkt.header.ssrc;
+
+    // Negative cache: known miss, skip room scan.
+    if (ctx.ssrc_miss_cache.contains(ssrc)) return null;
+
+    // Fast path: cached room lookup
+    if (ctx.ssrc_room_cache.get(ssrc)) |room| {
+        if (room.router.routeRtpPacket(pkt)) {
+            _ = ctx.ssrc_miss_cache.remove(ssrc);
+            return room;
+        }
+        _ = ctx.ssrc_room_cache.remove(ssrc);
+    }
+
+    // Slow path: scan rooms once, then cache
+    var room_iter = ctx.room_mgr.rooms.iterator();
+    while (room_iter.next()) |entry| {
+        const room = entry.value_ptr.*;
+        if (room.router.routeRtpPacket(pkt)) {
+            ctx.ssrc_room_cache.put(ctx.allocator, ssrc, room) catch {};
+            _ = ctx.ssrc_miss_cache.remove(ssrc);
+            return room;
+        }
+    }
+    ctx.ssrc_miss_cache.put(ctx.allocator, ssrc, {}) catch {};
+    return null;
+}
+
+fn ipv4FromSockaddr(addr: *const std.posix.sockaddr.storage) ?u32 {
+    const sa: *const std.posix.sockaddr = @ptrCast(addr);
+    if (sa.family != std.posix.AF.INET) return null;
+    const in: *const std.posix.sockaddr.in = @alignCast(@ptrCast(sa));
+    return in.addr;
+}
+
+fn tryDecryptWithTransport(
+    pt: *PeerTransport,
+    encrypted_data: []const u8,
+    pkt_buf: []u8,
+    pkt_len: *usize,
+    is_rtcp: bool,
+) bool {
+    const srtp_recv = if (pt.srtp_recv) |*s| s else return false;
+    if (encrypted_data.len > pkt_buf.len) return false;
+
+    @memcpy(pkt_buf[0..encrypted_data.len], encrypted_data);
+    pkt_len.* = encrypted_data.len;
+
+    if (is_rtcp) {
+        srtp_recv.unprotectRtcp(pkt_buf, pkt_len) catch return false;
+    } else {
+        srtp_recv.unprotectRtp(pkt_buf, pkt_len) catch return false;
+    }
+    return true;
+}
+
+fn lookupIpHint(ctx: *ServerContext, ip: u32) ?u64 {
+    if (ctx.ip_hint_last_valid and ctx.ip_hint_last_ip == ip) {
+        return ctx.ip_hint_last_key;
+    }
+    if (ctx.ip_hint_map.get(ip)) |key| {
+        ctx.ip_hint_last_ip = ip;
+        ctx.ip_hint_last_key = key;
+        ctx.ip_hint_last_valid = true;
+        return key;
+    }
+    return null;
+}
+
+fn updateIpHint(ctx: *ServerContext, ip: u32, key: u64) void {
+    if (ctx.ip_hint_last_valid and ctx.ip_hint_last_ip == ip and ctx.ip_hint_last_key == key) {
+        return;
+    }
+    if (ctx.ip_hint_map.get(ip)) |existing| {
+        if (existing == key) {
+            ctx.ip_hint_last_ip = ip;
+            ctx.ip_hint_last_key = key;
+            ctx.ip_hint_last_valid = true;
+            return;
+        }
+    }
+    ctx.ip_hint_map.put(ctx.allocator, ip, key) catch {};
+    ctx.ip_hint_last_ip = ip;
+    ctx.ip_hint_last_key = key;
+    ctx.ip_hint_last_valid = true;
+}
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -114,15 +234,20 @@ pub fn main() !void {
     ctx.* = ServerContext{
         .ice = ice,
         .dtls_ctx = dtls_ctx,
-        .dtls_transport = null,
-        .srtp_recv = null,
-        .srtp_send = null,
         .socket_handle = udp_socket.handle,
         .allocator = allocator,
         .src_addr = undefined,
         .addr_len = @sizeOf(std.posix.sockaddr.storage),
-        .room_mgr = RoomManager.init(std.heap.c_allocator),
+        .room_mgr = RoomManager.init(allocator),
         .api_ctx = undefined,
+        .peer_transports = .empty,
+        .decrypt_gen = 1,
+        .ip_hint_map = .empty,
+        .ip_hint_last_ip = 0,
+        .ip_hint_last_key = 0,
+        .ip_hint_last_valid = false,
+        .ssrc_room_cache = .empty,
+        .ssrc_miss_cache = .empty,
         .tcp_socket = tcp_socket,
         .fingerprint_str = fp_stored,
         .fingerprint_len = fp_str.len,
@@ -136,12 +261,17 @@ pub fn main() !void {
         .fingerprint = ctx.fingerprint_str[0..ctx.fingerprint_len],
         .server_ip = config.server_ip,
         .media_port = config.media_port,
+        .peer_transports = &ctx.peer_transports,
+        .ssrc_room_cache = &ctx.ssrc_room_cache,
+        .ssrc_miss_cache = &ctx.ssrc_miss_cache,
+        .socket_handle = udp_socket.handle,
     };
 
     defer {
-        if (ctx.dtls_transport) |*t| t.deinit();
-        if (ctx.srtp_recv) |*s| s.deinit();
-        if (ctx.srtp_send) |*s| s.deinit();
+        deinitPeerTransports(ctx);
+        ctx.ip_hint_map.deinit(allocator);
+        ctx.ssrc_room_cache.deinit(allocator);
+        ctx.ssrc_miss_cache.deinit(allocator);
         ctx.room_mgr.deinit();
     }
 
@@ -203,8 +333,8 @@ fn tcpClientFrame(rt: *tardy.Runtime, ctx: *ServerContext, client: tardy.Socket)
                 return;
             }
 
-            // Handle HTTP request
-            var resp_buf: [32768]u8 = undefined;
+            // Handle HTTP request (260KB for static file serving)
+            var resp_buf: [266240]u8 = undefined;
             const response = api.handleRequest(&ctx.api_ctx, req, &resp_buf) catch |e| {
                 log.err("API error: {any}", .{e});
                 const err_resp = http.Response.json(500, "{\"error\":\"internal error\"}");
@@ -306,12 +436,117 @@ fn sendUdpResponse(ctx: *ServerContext, data: []const u8) void {
     };
 }
 
+/// Get or create a PeerTransport for the given remote address
+fn getOrCreatePeerTransport(ctx: *ServerContext) !*PeerTransport {
+    const key = peer_transport.addrKey(&ctx.src_addr);
+    const gop = try ctx.peer_transports.getOrPut(ctx.allocator, key);
+    if (!gop.found_existing) {
+        const pt = try ctx.allocator.create(PeerTransport);
+        pt.* = PeerTransport.init(ctx.src_addr, ctx.addr_len);
+        gop.value_ptr.* = pt;
+        log.info("created new PeerTransport for addr key {d}", .{key});
+    }
+    if (ipv4FromSockaddr(&ctx.src_addr)) |ip| {
+        updateIpHint(ctx, ip, key);
+    }
+    return gop.value_ptr.*;
+}
+
+/// Keep exactly one address-key mapping for a transport after address migration.
+fn rekeyPeerTransport(ctx: *ServerContext, pt: *PeerTransport, new_key: u64) void {
+    if (ctx.peer_transports.get(new_key)) |existing| {
+        if (existing == pt) return;
+        // Address/port was reused while an old transport is still mapped.
+        // Remove all keys pointing to the old transport and destroy it.
+        while (true) {
+            var stale_key: ?u64 = null;
+            var stale_iter = ctx.peer_transports.iterator();
+            while (stale_iter.next()) |entry| {
+                if (entry.value_ptr.* == existing) {
+                    stale_key = entry.key_ptr.*;
+                    break;
+                }
+            }
+            if (stale_key) |k| {
+                _ = ctx.peer_transports.remove(k);
+                continue;
+            }
+            break;
+        }
+        existing.deinit(ctx.allocator);
+        ctx.allocator.destroy(existing);
+    }
+
+    while (true) {
+        var old_key: ?u64 = null;
+        var iter = ctx.peer_transports.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* != pt) continue;
+            if (entry.key_ptr.* == new_key) continue;
+            old_key = entry.key_ptr.*;
+            break;
+        }
+        if (old_key) |k| {
+            _ = ctx.peer_transports.remove(k);
+            continue;
+        }
+        break;
+    }
+
+    ctx.peer_transports.put(ctx.allocator, new_key, pt) catch {};
+}
+
+const PeerBindLookup = struct {
+    room: *Room,
+    peer_id: []const u8,
+};
+
+/// Wire consumer send callbacks for a peer in a known room.
+fn wireConsumerCallbacksForRoom(
+    ctx: *ServerContext,
+    pt: *PeerTransport,
+    room: *Room,
+    bound_peer_id: []const u8,
+) void {
+    var wired: usize = 0;
+    const peer = room.peers.getPtr(bound_peer_id) orelse return;
+
+    // Ensure ConsumerSendCtx is allocated
+    if (!pt.send_ctx_initialized) {
+        pt.send_ctx = .{
+            .pt = pt,
+            .socket_handle = ctx.socket_handle,
+        };
+        pt.send_ctx_initialized = true;
+    }
+
+    for (peer.consumer_ids.items) |cons_id| {
+        if (room.router.getConsumer(cons_id)) |consumer| {
+                consumer.setSendCallback(
+                    peer_transport.consumerSendCallback,
+                    @ptrCast(&pt.send_ctx),
+                );
+            wired += 1;
+        }
+    }
+
+    if (wired > 0) {
+        log.info("wired {d} consumer callbacks for peer {s}", .{ wired, bound_peer_id });
+    }
+}
+
 fn udpRecvFrame(rt: *tardy.Runtime, ctx: *ServerContext) !void {
     _ = rt;
     log.info("UDP media handler ready", .{});
 
     var recv_buf: [2048]u8 = undefined;
     var response_buf: [2048]u8 = undefined;
+    var hot_key: u64 = 0;
+    var hot_pt: ?*PeerTransport = null;
+    var hot_valid = false;
+    var hot_ssrc: u32 = 0;
+    var hot_room: ?*Room = null;
+    var hot_ssrc_valid = false;
 
     while (true) {
         ctx.addr_len = @sizeOf(std.posix.sockaddr.storage);
@@ -324,6 +559,11 @@ fn udpRecvFrame(rt: *tardy.Runtime, ctx: *ServerContext) !void {
             &ctx.addr_len,
         ) catch |e| {
             if (e == error.WouldBlock) {
+                // Another frame may run while we yield; avoid stale pointer cache.
+                hot_valid = false;
+                hot_pt = null;
+                hot_ssrc_valid = false;
+                hot_room = null;
                 tardy.Frame.yield();
                 continue;
             }
@@ -339,57 +579,189 @@ fn udpRecvFrame(rt: *tardy.Runtime, ctx: *ServerContext) !void {
 
         switch (pkt_type) {
             .stun_msg => {
+                // Just respond to STUN — do NOT create any transport here
                 if (stun.isStun(data)) {
                     const response_len = ctx.ice.processStunMessage(data, remote_addr, &response_buf) catch continue;
                     if (response_len) |len| sendUdpResponse(ctx, response_buf[0..len]);
-
-                    if (ctx.ice.isReady() and ctx.dtls_transport == null) {
-                        log.info("ICE ready, creating DTLS transport", .{});
-                        ctx.dtls_transport = DtlsTransport.init(&ctx.dtls_ctx, .server) catch |e| {
-                            log.err("DTLS transport init failed: {any}", .{e});
-                            continue;
-                        };
-                    }
                 }
             },
             .dtls => {
-                if (ctx.dtls_transport) |*dtls| {
-                    const dtls_out = dtls.processIncomingData(data, &response_buf) catch continue;
-                    if (dtls_out) |len| sendUdpResponse(ctx, response_buf[0..len]);
+                // Lazy transport creation: create PeerTransport on first DTLS packet
+                const pt = getOrCreatePeerTransport(ctx) catch |e| {
+                    log.err("failed to get/create PeerTransport: {any}", .{e});
+                    continue;
+                };
 
-                    if (dtls.isConnected() and ctx.srtp_recv == null) {
-                        log.info("DTLS connected, extracting SRTP keys", .{});
-                        if (dtls.getSelectedSrtpProfile()) |profile| log.info("SRTP profile: {s}", .{profile});
+                if (pt.dtls == null) {
+                    log.info("creating DTLS transport for new peer", .{});
+                    pt.dtls = DtlsTransport.init(&ctx.dtls_ctx, .server) catch |e| {
+                        log.err("DTLS transport init failed: {any}", .{e});
+                        continue;
+                    };
+                }
 
-                        const keying = dtls.extractSrtpKeyingMaterial() catch continue;
-                        ctx.srtp_recv = SrtpSession.init(keying, true) catch continue;
-                        ctx.srtp_send = SrtpSession.init(keying, false) catch continue;
-                        log.info("SRTP sessions established", .{});
-                    }
+                var dtls = &(pt.dtls.?);
+                const dtls_out = dtls.processIncomingData(data, &response_buf) catch continue;
+                if (dtls_out) |len| sendUdpResponse(ctx, response_buf[0..len]);
+
+                if (dtls.isConnected() and pt.srtp_recv == null) {
+                    log.info("DTLS connected for peer, extracting SRTP keys", .{});
+                    if (dtls.getSelectedSrtpProfile()) |profile| log.info("SRTP profile: {s}", .{profile});
+
+                    const keying = dtls.extractSrtpKeyingMaterial() catch continue;
+                    pt.srtp_recv = SrtpSession.init(keying, true) catch continue;
+                    pt.srtp_send = SrtpSession.init(keying, false) catch continue;
+                    log.info("SRTP sessions established for peer", .{});
                 }
             },
             .rtp_rtcp => {
-                if (ctx.srtp_recv) |*srtp_sess| {
-                    var pkt_buf: [2048]u8 = undefined;
-                    @memcpy(pkt_buf[0..n], data);
-                    var pkt_len: usize = n;
+                const key = peer_transport.addrKey(&ctx.src_addr);
+                const is_rtcp = rtp_packet.isRtcp(data);
 
-                    if (rtp_packet.isRtcp(data)) {
-                        srtp_sess.unprotectRtcp(&pkt_buf, &pkt_len) catch continue;
+                var pkt_buf: [2048]u8 = undefined;
+                var pkt_len: usize = n;
+
+                var pt: ?*PeerTransport = null;
+
+                // Very hot path: consecutive packets from same addr key.
+                if (hot_valid and hot_key == key and hot_pt != null) {
+                    if (tryDecryptWithTransport(hot_pt.?, data, &pkt_buf, &pkt_len, is_rtcp)) {
+                        pt = hot_pt;
                     } else {
-                        srtp_sess.unprotectRtp(&pkt_buf, &pkt_len) catch continue;
-                        // Route through the first room's router (simplified for MVP)
-                        var room_iter = ctx.room_mgr.rooms.iterator();
-                        if (room_iter.next()) |entry| {
-                            var pkt = rtp_packet.Packet.parse(pkt_buf[0..pkt_len]) catch continue;
-                            entry.value_ptr.*.router.routeRtpPacket(&pkt);
+                        hot_valid = false;
+                        hot_pt = null;
+                    }
+                }
+
+                // Fast path: look up PeerTransport by exact addr key
+                if (pt == null) {
+                    pt = ctx.peer_transports.get(key);
+                    if (pt) |p| {
+                        if (!tryDecryptWithTransport(p, data, &pkt_buf, &pkt_len, is_rtcp)) {
+                            pt = null; // wrong transport, try hint/slow paths
                         }
+                    }
+                }
+
+                // Hint path: same client IP, previous known addr key
+                if (pt == null) {
+                    if (ipv4FromSockaddr(&ctx.src_addr)) |ip| {
+                        if (lookupIpHint(ctx, ip)) |hint_key| {
+                            if (hint_key != key) {
+                                if (ctx.peer_transports.get(hint_key)) |hint_pt| {
+                                    if (tryDecryptWithTransport(hint_pt, data, &pkt_buf, &pkt_len, is_rtcp)) {
+                                        pt = hint_pt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Slow path: Chrome sent from a different port than DTLS.
+                // Try each PeerTransport's SRTP keys.
+                if (pt == null) {
+                    const gen = ctx.decrypt_gen;
+                    ctx.decrypt_gen +%= 1;
+                    if (ctx.decrypt_gen == 0) ctx.decrypt_gen = 1;
+                    const found = peer_transport.tryDecryptFind(
+                        &ctx.peer_transports,
+                        data,
+                        &pkt_buf,
+                        &pkt_len,
+                        is_rtcp,
+                        gen,
+                    );
+                    if (found) |f| {
+                        pt = f;
+                        // Re-register under the new addr key for fast future lookups.
+                        f.remote_addr = ctx.src_addr;
+                        f.addr_len = ctx.addr_len;
+                        rekeyPeerTransport(ctx, f, key);
+                        log.info("re-registered PeerTransport under new addr key {d}", .{key});
+                    }
+                }
+
+                const the_pt = pt orelse continue;
+                hot_key = key;
+                hot_pt = the_pt;
+                hot_valid = true;
+                if (ipv4FromSockaddr(&ctx.src_addr)) |ip| {
+                    updateIpHint(ctx, ip, key);
+                }
+
+                if (!is_rtcp) {
+                    var pkt = rtp_packet.Packet.parse(pkt_buf[0..pkt_len]) catch continue;
+                    const ssrc = pkt.header.ssrc;
+
+                    // Lazy peer binding: first RTP with known SSRC → bind peer to transport
+                    if (the_pt.peer_id == null) {
+                        if (findPeerByProducerSsrcFast(ctx, ssrc)) |lookup| {
+                            the_pt.peer_id = lookup.peer_id;
+                            the_pt.bound_room = lookup.room;
+                            log.info("bound peer {s} to transport (ssrc={d})", .{ lookup.peer_id, ssrc });
+                            wireConsumerCallbacksForRoom(ctx, the_pt, lookup.room, lookup.peer_id);
+                        }
+                    }
+
+                    // Fastest path: route directly to the room bound to this transport.
+                    if (the_pt.bound_room) |room| {
+                        if (room.router.routeRtpPacket(&pkt)) continue;
+                        the_pt.bound_room = null;
+                    }
+                    // Local stream hot-path: consecutive packets for same SSRC.
+                    if (hot_ssrc_valid and hot_ssrc == ssrc and hot_room != null) {
+                        if (hot_room.?.router.routeRtpPacket(&pkt)) continue;
+                        hot_ssrc_valid = false;
+                        hot_room = null;
+                    }
+
+                    if (routeRtpToRoom(ctx, &pkt)) |room| {
+                        hot_ssrc = ssrc;
+                        hot_room = room;
+                        hot_ssrc_valid = true;
                     }
                 }
             },
             .unknown => {},
         }
     }
+}
+
+/// Find which peer owns a producer with the given SSRC.
+/// Uses SSRC->room cache first, then falls back to room scan.
+fn findPeerByProducerSsrcFast(ctx: *ServerContext, ssrc: u32) ?PeerBindLookup {
+    if (ctx.ssrc_miss_cache.contains(ssrc)) return null;
+
+    if (ctx.ssrc_room_cache.get(ssrc)) |room| {
+        if (room.findPeerByProducerSsrc(ssrc)) |peer_id| {
+            _ = ctx.ssrc_miss_cache.remove(ssrc);
+            return .{ .room = room, .peer_id = peer_id };
+        }
+        _ = ctx.ssrc_room_cache.remove(ssrc);
+    }
+
+    var room_iter = ctx.room_mgr.rooms.iterator();
+    while (room_iter.next()) |room_entry| {
+        const room = room_entry.value_ptr.*;
+        if (room.findPeerByProducerSsrc(ssrc)) |peer_id| {
+            ctx.ssrc_room_cache.put(ctx.allocator, ssrc, room) catch {};
+            _ = ctx.ssrc_miss_cache.remove(ssrc);
+            return .{ .room = room, .peer_id = peer_id };
+        }
+    }
+    ctx.ssrc_miss_cache.put(ctx.allocator, ssrc, {}) catch {};
+    return null;
+}
+
+/// Legacy helper retained for clarity in tests/tools that may call it directly.
+fn findPeerByProducerSsrc(room_mgr: *RoomManager, ssrc: u32) ?[]const u8 {
+    var room_iter = room_mgr.rooms.iterator();
+    while (room_iter.next()) |room_entry| {
+        const room = room_entry.value_ptr.*;
+        if (room.findPeerByProducerSsrc(ssrc)) |peer_id| return peer_id;
+    }
+    return null;
 }
 
 test {
@@ -417,8 +789,16 @@ test {
     _ = @import("signaling/http_server.zig");
     _ = @import("signaling/websocket.zig");
     _ = @import("signaling/router_api.zig");
+    _ = @import("signaling/static_files.zig");
     _ = @import("room/room.zig");
+    _ = @import("transport/peer_transport.zig");
     _ = @import("utils/ring_buffer.zig");
     _ = @import("utils/allocator.zig");
     _ = @import("utils/config.zig");
+    _ = @import("utils/json_helper.zig");
+    _ = @import("utils/json_parser.zig");
+    _ = @import("utils/json_tokenizer.zig");
+    _ = @import("utils/json_sax.zig");
+    _ = @import("utils/json_decode.zig");
+    _ = @import("utils/json_writer.zig");
 }

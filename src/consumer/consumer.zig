@@ -11,7 +11,7 @@ pub const ConsumerStats = struct {
 };
 
 /// Callback type for sending packets out
-pub const SendCallback = *const fn (data: []const u8, ctx: *anyopaque) void;
+pub const SendCallback = *const fn (data: []u8, len: *usize, ctx: *anyopaque) void;
 
 /// SimpleConsumer forwards a single RTP stream from a Producer to a peer.
 /// It rewrites SSRC and sequence numbers to present a clean stream to the consumer.
@@ -24,6 +24,7 @@ pub const SimpleConsumer = struct {
     paused: bool,
     seq_manager: SeqManager,
     stats: ConsumerStats,
+    stats_enabled: bool,
     needs_keyframe: bool,
     send_cb: ?SendCallback,
     send_ctx: ?*anyopaque,
@@ -38,10 +39,15 @@ pub const SimpleConsumer = struct {
             .paused = false,
             .seq_manager = SeqManager.init(),
             .stats = .{ .packet_count = 0, .byte_count = 0 },
+            .stats_enabled = false,
             .needs_keyframe = true, // Always need keyframe when starting
             .send_cb = null,
             .send_ctx = null,
         };
+    }
+
+    pub fn setStatsEnabled(self: *SimpleConsumer, enabled: bool) void {
+        self.stats_enabled = enabled;
     }
 
     /// Set the callback used to send packets to the consumer's transport
@@ -54,6 +60,7 @@ pub const SimpleConsumer = struct {
     /// The packet buffer is copied and rewritten, then sent via the callback
     pub fn sendRtpPacket(self: *SimpleConsumer, pkt: *const rtp_packet.Packet) void {
         if (self.paused) return;
+        const cb = self.send_cb orelse return;
 
         // If we need a keyframe (video), wait for one
         if (self.needs_keyframe and self.kind == .video) {
@@ -68,9 +75,10 @@ pub const SimpleConsumer = struct {
         // Rewrite sequence number
         const new_seq = self.seq_manager.input(pkt.header.sequence_number);
 
-        // Copy the packet buffer for rewriting
-        var send_buf: [1500]u8 = undefined;
-        const pkt_len = pkt.buffer.len;
+        // Copy once, rewrite in-place, then let transport SRTP-protect/send in-place.
+        // Extra tail room avoids a second copy for SRTP auth tag expansion.
+        var send_buf: [1500 + 64]u8 = undefined;
+        var pkt_len: usize = pkt.buffer.len;
         if (pkt_len > send_buf.len) return;
 
         @memcpy(send_buf[0..pkt_len], pkt.buffer[0..pkt_len]);
@@ -79,14 +87,14 @@ pub const SimpleConsumer = struct {
         std.mem.writeInt(u32, send_buf[8..12], self.mapped_ssrc, .big);
         std.mem.writeInt(u16, send_buf[2..4], new_seq, .big);
 
-        // Update stats
-        self.stats.packet_count += 1;
-        self.stats.byte_count += pkt.payload_len;
+        // Optional per-consumer stats
+        if (self.stats_enabled) {
+            self.stats.packet_count += 1;
+            self.stats.byte_count += pkt.payload_len;
+        }
 
         // Send via callback
-        if (self.send_cb) |cb| {
-            cb(send_buf[0..pkt_len], self.send_ctx.?);
-        }
+        cb(send_buf[0..], &pkt_len, self.send_ctx.?);
     }
 
     /// Request a keyframe (e.g., when consumer first subscribes or resumes)
@@ -117,6 +125,7 @@ pub const SimpleConsumer = struct {
 
 test "consumer_basic_forwarding" {
     var consumer = SimpleConsumer.init(1, .audio, 10, 0xAABBCCDD, 111);
+    consumer.setStatsEnabled(true);
 
     // Create an RTP packet
     var buf = [_]u8{
@@ -129,13 +138,14 @@ test "consumer_basic_forwarding" {
 
     const pkt = try rtp_packet.Packet.parse(&buf);
 
-    // No callback set — just verify it doesn't crash
+    // No callback set — packet should be skipped.
     consumer.sendRtpPacket(&pkt);
-    try std.testing.expectEqual(@as(u64, 1), consumer.stats.packet_count);
+    try std.testing.expectEqual(@as(u64, 0), consumer.stats.packet_count);
 }
 
 test "consumer_paused" {
     var consumer = SimpleConsumer.init(1, .audio, 10, 0xAA, 111);
+    consumer.setStatsEnabled(true);
     consumer.pause();
 
     var buf = [_]u8{
@@ -154,7 +164,13 @@ test "consumer_paused" {
 }
 
 test "consumer_video_needs_keyframe" {
+    const TestCtx = struct {
+        fn send(_: []u8, _: *usize, _: *anyopaque) void {}
+    };
+    var dummy_ctx: u8 = 0;
     var consumer = SimpleConsumer.init(1, .video, 10, 0xAA, 96);
+    consumer.setStatsEnabled(true);
+    consumer.setSendCallback(TestCtx.send, @ptrCast(&dummy_ctx));
 
     // Non-keyframe VP8 packet (first payload byte bit 0 = 1 means not keyframe)
     var buf = [_]u8{
@@ -192,7 +208,7 @@ test "consumer_seq_rewriting_with_callback" {
         var last_seq: u16 = 0;
         var call_count: usize = 0;
 
-        fn send(data: []const u8, _: *anyopaque) void {
+        fn send(data: []u8, _: *usize, _: *anyopaque) void {
             last_ssrc = std.mem.readInt(u32, data[8..12], .big);
             last_seq = std.mem.readInt(u16, data[2..4], .big);
             call_count += 1;
@@ -202,6 +218,7 @@ test "consumer_seq_rewriting_with_callback" {
     TestCtx.call_count = 0;
     var dummy_ctx: u8 = 0;
     var consumer = SimpleConsumer.init(1, .audio, 10, 0xDEADBEEF, 111);
+    consumer.setStatsEnabled(true);
     consumer.setSendCallback(TestCtx.send, @ptrCast(&dummy_ctx));
 
     // Send two packets

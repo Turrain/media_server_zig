@@ -6,6 +6,7 @@ pub const Method = enum {
     GET,
     POST,
     PUT,
+    PATCH,
     DELETE,
     OPTIONS,
     UNKNOWN,
@@ -14,6 +15,7 @@ pub const Method = enum {
         if (std.mem.eql(u8, s, "GET")) return .GET;
         if (std.mem.eql(u8, s, "POST")) return .POST;
         if (std.mem.eql(u8, s, "PUT")) return .PUT;
+        if (std.mem.eql(u8, s, "PATCH")) return .PATCH;
         if (std.mem.eql(u8, s, "DELETE")) return .DELETE;
         if (std.mem.eql(u8, s, "OPTIONS")) return .OPTIONS;
         return .UNKNOWN;
@@ -128,7 +130,7 @@ pub const Response = struct {
         try w.print("Content-Type: {s}\r\n", .{self.content_type});
         try w.print("Content-Length: {d}\r\n", .{self.body.len});
         try w.writeAll("Access-Control-Allow-Origin: *\r\n");
-        try w.writeAll("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
+        try w.writeAll("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n");
         try w.writeAll("Access-Control-Allow-Headers: Content-Type\r\n");
 
         if (self.extra_headers) |hdrs| {
@@ -147,6 +149,7 @@ pub const Response = struct {
             201 => "Created",
             204 => "No Content",
             400 => "Bad Request",
+            409 => "Conflict",
             404 => "Not Found",
             405 => "Method Not Allowed",
             500 => "Internal Server Error",
