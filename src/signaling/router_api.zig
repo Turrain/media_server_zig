@@ -4,7 +4,7 @@ const static = @import("static_files.zig");
 const RoomManager = @import("../room/room.zig").RoomManager;
 const codecs = @import("../rtp/codecs.zig");
 const sdp = @import("../sdp/sdp.zig");
-const json_helper = @import("../utils/json_helper.zig");
+const json = @import("../utils/json.zig");
 const DtlsContext = @import("../dtls/dtls_transport.zig").DtlsContext;
 const IceServer = @import("../ice/ice_server.zig").IceServer;
 const peer_transport = @import("../transport/peer_transport.zig");
@@ -12,6 +12,18 @@ const PeerTransport = peer_transport.PeerTransport;
 const ConsumerSendCtx = peer_transport.ConsumerSendCtx;
 
 const log = std.log.scoped(.api);
+
+// API-specific request types for fast JSON parsing
+const CreateRoomRequest = struct { room_id: ?[]const u8 = null };
+const JoinRoomRequest = struct { peer_id: ?[]const u8 = null, display_name: ?[]const u8 = null };
+const UpdatePeerRequest = struct {
+    display_name: ?[]const u8 = null,
+    hand_raised: ?bool = null,
+    mic_enabled: ?bool = null,
+    cam_enabled: ?bool = null,
+};
+const ProduceRequest = struct { kind: ?[]const u8 = null };
+const ConsumeRequest = struct { producer_id: ?u32 = null };
 
 pub const ApiContext = struct {
     room_mgr: *RoomManager,
@@ -112,9 +124,9 @@ pub fn handleRequest(
 }
 
 fn handleCreateRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
-    const fast = json_helper.parseCreateRoomFast(req.body) catch |e| switch (e) {
+    const fast = json.parseFast(CreateRoomRequest, req.body) catch |e| switch (e) {
         error.FastPathUnsupported => {
-            var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+            var json_body = json.Body.parse(ctx.allocator, req.body) catch {
                 const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
                 return resp.serialize(resp_buf);
             };
@@ -147,10 +159,15 @@ fn finishCreateRoom(ctx: *ApiContext, room_id: []const u8, resp_buf: []u8) ![]co
     };
 
     var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{\"roomId\":\"{s}\"}}", .{room_id}) catch {
+    var stream = std.io.fixedBufferStream(&body_buf);
+    var w = json.streamingWriter(stream.writer());
+    w.beginObject() catch unreachable;
+    w.field("roomId", room_id) catch {
         const resp = http.Response.json(500, "{\"error\":\"internal error\"}");
         return resp.serialize(resp_buf);
     };
+    w.endObject() catch unreachable;
+    const body = stream.getWritten();
 
     const resp = http.Response.json(201, body);
     return resp.serialize(resp_buf);
@@ -159,21 +176,21 @@ fn finishCreateRoom(ctx: *ApiContext, room_id: []const u8, resp_buf: []u8) ![]co
 fn handleListRooms(ctx: *ApiContext, resp_buf: []u8) ![]const u8 {
     var body_buf: [4096]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.writeAll("{\"rooms\":[");
+    try w.beginObject();
+    try w.fieldKey("rooms");
+    try w.beginArray();
     var iter = ctx.room_mgr.rooms.iterator();
-    var first = true;
     while (iter.next()) |entry| {
-        if (!first) try w.writeAll(",");
         const room = entry.value_ptr.*;
-        try w.print("{{\"id\":\"{s}\",\"peers\":{d}}}", .{
-            room.id,
-            room.peerCount(),
-        });
-        first = false;
+        try w.beginObject();
+        try w.field("id", room.id);
+        try w.field("peers", room.peerCount());
+        try w.endObject();
     }
-    try w.writeAll("]}");
+    try w.endArray();
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -192,9 +209,12 @@ fn handleGetRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
 
     var body_buf: [4096]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.print("{{\"id\":\"{s}\",\"peers\":{d}}}", .{ room.id, room.peerCount() });
+    try w.beginObject();
+    try w.field("id", room.id);
+    try w.field("peers", room.peerCount());
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -209,10 +229,10 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
     var peer_id: ?[]const u8 = null;
     var display_name: ?[]const u8 = null;
     var join_use_fallback = false;
-    const fast = json_helper.parseJoinRoomFast(req.body) catch |e| switch (e) {
+    const fast = json.parseFast(JoinRoomRequest, req.body) catch |e| switch (e) {
         error.FastPathUnsupported => blk: {
             join_use_fallback = true;
-            break :blk json_helper.JoinRoomFast{};
+            break :blk JoinRoomRequest{};
         },
         else => {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
@@ -220,7 +240,7 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
         },
     };
     if (join_use_fallback) {
-        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+        var json_body = json.Body.parse(ctx.allocator, req.body) catch {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
             return resp.serialize(resp_buf);
         };
@@ -256,14 +276,17 @@ fn handleJoinRoom(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
 
     var body_buf: [4096]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.print("{{\"peerId\":\"{s}\",\"existingProducers\":[", .{final_peer_id});
+    try w.beginObject();
+    try w.field("peerId", final_peer_id);
+    try w.fieldKey("existingProducers");
+    try w.beginArray();
     for (0..count) |i| {
-        if (i > 0) try w.writeAll(",");
-        try w.print("{d}", .{prod_ids[i]});
+        try w.element(prod_ids[i]);
     }
-    try w.writeAll("]}");
+    try w.endArray();
+    try w.endObject();
 
     const resp = http.Response.json(201, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -282,29 +305,26 @@ fn handleListPeers(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) !
 
     var body_buf: [8192]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.writeAll("{\"peers\":[");
+    try w.beginObject();
+    try w.fieldKey("peers");
+    try w.beginArray();
     var iter = room.peers.iterator();
-    var first = true;
     while (iter.next()) |entry| {
-        if (!first) try w.writeAll(",");
         const peer = entry.value_ptr;
-        try w.print(
-            "{{\"id\":\"{s}\",\"displayName\":\"{s}\",\"producers\":{d},\"consumers\":{d},\"handRaised\":{s},\"micEnabled\":{s},\"camEnabled\":{s}}}",
-            .{
-                peer.id,
-                peer.display_name,
-                peer.producer_ids.items.len,
-                peer.consumer_ids.items.len,
-                if (peer.hand_raised) @as([]const u8, "true") else "false",
-                if (peer.mic_enabled) @as([]const u8, "true") else "false",
-                if (peer.cam_enabled) @as([]const u8, "true") else "false",
-            },
-        );
-        first = false;
+        try w.beginObject();
+        try w.field("id", peer.id);
+        try w.field("displayName", peer.display_name);
+        try w.field("producers", peer.producer_ids.items.len);
+        try w.field("consumers", peer.consumer_ids.items.len);
+        try w.field("handRaised", peer.hand_raised);
+        try w.field("micEnabled", peer.mic_enabled);
+        try w.field("camEnabled", peer.cam_enabled);
+        try w.endObject();
     }
-    try w.writeAll("]}");
+    try w.endArray();
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -372,10 +392,10 @@ fn handleUpdatePeer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) 
     var cam_enabled: ?bool = null;
 
     var update_use_fallback = false;
-    const fast = json_helper.parseUpdatePeerFast(req.body) catch |e| switch (e) {
+    const fast = json.parseFast(UpdatePeerRequest, req.body) catch |e| switch (e) {
         error.FastPathUnsupported => blk: {
             update_use_fallback = true;
-            break :blk json_helper.UpdatePeerFast{};
+            break :blk UpdatePeerRequest{};
         },
         else => {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
@@ -384,7 +404,7 @@ fn handleUpdatePeer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) 
     };
 
     if (update_use_fallback) {
-        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+        var json_body = json.Body.parse(ctx.allocator, req.body) catch {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
             return resp.serialize(resp_buf);
         };
@@ -422,10 +442,10 @@ fn handleProduce(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
 
     var kind_str: []const u8 = "audio";
     var produce_use_fallback = false;
-    const fast = json_helper.parseProduceFast(req.body) catch |e| switch (e) {
+    const fast = json.parseFast(ProduceRequest, req.body) catch |e| switch (e) {
         error.FastPathUnsupported => blk: {
             produce_use_fallback = true;
-            break :blk json_helper.ProduceFast{};
+            break :blk ProduceRequest{};
         },
         else => {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
@@ -433,7 +453,7 @@ fn handleProduce(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         },
     };
     if (produce_use_fallback) {
-        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+        var json_body = json.Body.parse(ctx.allocator, req.body) catch {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
             return resp.serialize(resp_buf);
         };
@@ -464,10 +484,12 @@ fn handleProduce(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
     }
 
     var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{\"producerId\":{d}}}", .{prod_id}) catch {
-        const resp = http.Response.json(500, "{\"error\":\"internal error\"}");
-        return resp.serialize(resp_buf);
-    };
+    var stream = std.io.fixedBufferStream(&body_buf);
+    var w = json.streamingWriter(stream.writer());
+    try w.beginObject();
+    try w.field("producerId", prod_id);
+    try w.endObject();
+    const body = stream.getWritten();
 
     const resp = http.Response.json(201, body);
     return resp.serialize(resp_buf);
@@ -486,10 +508,10 @@ fn handleConsume(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
 
     var prod_id: ?u32 = null;
     var consume_use_fallback = false;
-    const fast = json_helper.parseConsumeFast(req.body) catch |e| switch (e) {
+    const fast = json.parseFast(ConsumeRequest, req.body) catch |e| switch (e) {
         error.FastPathUnsupported => blk: {
             consume_use_fallback = true;
-            break :blk json_helper.ConsumeFast{};
+            break :blk ConsumeRequest{};
         },
         else => {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
@@ -497,7 +519,7 @@ fn handleConsume(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
         },
     };
     if (consume_use_fallback) {
-        var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+        var json_body = json.Body.parse(ctx.allocator, req.body) catch {
             const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
             return resp.serialize(resp_buf);
         };
@@ -539,20 +561,16 @@ fn handleConsume(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]
     wireConsumerIfTransportBound(ctx, room, peer_id, cons_id);
 
     var body_buf: [512]u8 = undefined;
-    const body = std.fmt.bufPrint(
-        &body_buf,
-        "{{\"consumerId\":{d},\"producerId\":{d},\"kind\":\"{s}\",\"sourcePeerId\":\"{s}\",\"sourceDisplayName\":\"{s}\"}}",
-        .{
-            cons_id,
-            final_prod_id,
-            if (producer.kind == .audio) @as([]const u8, "audio") else "video",
-            source_peer_id,
-            source_display_name,
-        },
-    ) catch {
-        const resp = http.Response.json(500, "{\"error\":\"internal error\"}");
-        return resp.serialize(resp_buf);
-    };
+    var stream = std.io.fixedBufferStream(&body_buf);
+    var w = json.streamingWriter(stream.writer());
+    try w.beginObject();
+    try w.field("consumerId", cons_id);
+    try w.field("producerId", final_prod_id);
+    try w.field("kind", if (producer.kind == .audio) @as([]const u8, "audio") else "video");
+    try w.field("sourcePeerId", source_peer_id);
+    try w.field("sourceDisplayName", source_display_name);
+    try w.endObject();
+    const body = stream.getWritten();
 
     const resp = http.Response.json(201, body);
     return resp.serialize(resp_buf);
@@ -562,19 +580,21 @@ fn handleGetCapabilities(ctx: *ApiContext, resp_buf: []u8) ![]const u8 {
     _ = ctx;
     var body_buf: [2048]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.writeAll("{\"codecs\":[");
-    for (codecs.supported_codecs, 0..) |codec, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.print("{{\"name\":\"{s}\",\"pt\":{d},\"clockRate\":{d},\"kind\":\"{s}\"}}", .{
-            codec.name,
-            codec.payload_type,
-            codec.clock_rate,
-            if (codec.kind == .audio) @as([]const u8, "audio") else "video",
-        });
+    try w.beginObject();
+    try w.fieldKey("codecs");
+    try w.beginArray();
+    for (codecs.supported_codecs) |codec| {
+        try w.beginObject();
+        try w.field("name", codec.name);
+        try w.field("pt", codec.payload_type);
+        try w.field("clockRate", codec.clock_rate);
+        try w.field("kind", if (codec.kind == .audio) @as([]const u8, "audio") else "video");
+        try w.endObject();
     }
-    try w.writeAll("]}");
+    try w.endArray();
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -596,19 +616,20 @@ fn handleListProducers(ctx: *ApiContext, req: *const http.Request, resp_buf: []u
 
     var body_buf: [4096]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.writeAll("{\"producers\":[");
+    try w.beginObject();
+    try w.fieldKey("producers");
+    try w.beginArray();
     for (0..count) |i| {
-        if (i > 0) try w.writeAll(",");
-        try w.print("{d}", .{prod_ids[i]});
+        try w.element(prod_ids[i]);
     }
-    try w.writeAll("],\"details\":[");
-    var first_detail = true;
+    try w.endArray();
+    try w.fieldKey("details");
+    try w.beginArray();
     for (0..count) |i| {
         const prod_id = prod_ids[i];
         const producer = room.router.getProducer(prod_id) orelse continue;
-        if (!first_detail) try w.writeAll(",");
         const owner_peer_id = room.producer_owner.get(prod_id) orelse "";
         var owner_name: []const u8 = owner_peer_id;
         if (owner_peer_id.len > 0) {
@@ -616,25 +637,22 @@ fn handleListProducers(ctx: *ApiContext, req: *const http.Request, resp_buf: []u
                 owner_name = owner_peer.display_name;
             }
         }
-        try w.print(
-            "{{\"id\":{d},\"kind\":\"{s}\",\"peerId\":\"{s}\",\"displayName\":\"{s}\"}}",
-            .{
-                prod_id,
-                if (producer.kind == .audio) @as([]const u8, "audio") else "video",
-                owner_peer_id,
-                owner_name,
-            },
-        );
-        first_detail = false;
+        try w.beginObject();
+        try w.field("id", prod_id);
+        try w.field("kind", if (producer.kind == .audio) @as([]const u8, "audio") else "video");
+        try w.field("peerId", owner_peer_id);
+        try w.field("displayName", owner_name);
+        try w.endObject();
     }
-    try w.writeAll("]}");
+    try w.endArray();
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
 }
 
 fn handleSdpOffer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![]const u8 {
-    var json_body = json_helper.Body.parse(ctx.allocator, req.body) catch {
+    var json_body = json.Body.parse(ctx.allocator, req.body) catch {
         const resp = http.Response.json(400, "{\"error\":\"invalid json\"}");
         return resp.serialize(resp_buf);
     };
@@ -725,23 +743,15 @@ fn handleSdpOffer(ctx: *ApiContext, req: *const http.Request, resp_buf: []u8) ![
         return resp.serialize(resp_buf);
     };
 
-    // Wrap in JSON response — we need to escape the SDP for JSON
+    // Wrap in JSON response — StreamingWriter handles SDP string escaping automatically
     var body_buf: [16384]u8 = undefined;
     var stream = std.io.fixedBufferStream(&body_buf);
-    const w = stream.writer();
+    var w = json.streamingWriter(stream.writer());
 
-    try w.writeAll("{\"type\":\"answer\",\"sdp\":\"");
-    // Escape the SDP string for JSON
-    for (answer) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\r' => try w.writeAll("\\r"),
-            '\n' => try w.writeAll("\\n"),
-            else => try w.writeByte(c),
-        }
-    }
-    try w.writeAll("\"}");
+    try w.beginObject();
+    try w.field("type", @as([]const u8, "answer"));
+    try w.field("sdp", answer);
+    try w.endObject();
 
     const resp = http.Response.json(200, stream.getWritten());
     return resp.serialize(resp_buf);
@@ -841,8 +851,8 @@ fn cleanupPeerTransportsForPeer(ctx: *ApiContext, peer_id: []const u8) void {
 // --- Tests ---
 
 test "extract_json_string" {
-    const json = "{\"roomId\":\"test-123\",\"name\":\"hi\"}";
-    var body = try json_helper.Body.parse(std.testing.allocator, json);
+    const json_input = "{\"roomId\":\"test-123\",\"name\":\"hi\"}";
+    var body = try json.Body.parse(std.testing.allocator, json_input);
     defer body.deinit();
     try std.testing.expectEqualStrings("test-123", body.getString("roomId").?);
     try std.testing.expectEqualStrings("hi", body.getString("name").?);
