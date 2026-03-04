@@ -795,10 +795,5 @@ test {
     _ = @import("utils/ring_buffer.zig");
     _ = @import("utils/allocator.zig");
     _ = @import("utils/config.zig");
-    _ = @import("utils/json_helper.zig");
-    _ = @import("utils/json_parser.zig");
-    _ = @import("utils/json_tokenizer.zig");
-    _ = @import("utils/json_sax.zig");
-    _ = @import("utils/json_decode.zig");
-    _ = @import("utils/json_writer.zig");
+    _ = @import("utils/json.zig");
 }
