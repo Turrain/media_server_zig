@@ -789,28 +789,6 @@ fn parseHex4(bytes: []const u8) !u21 {
     return cp;
 }
 
-fn appendUtf8(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, cp: u21) !void {
-    if (cp <= 0x7F) {
-        try list.append(allocator, @as(u8, @intCast(cp)));
-    } else if (cp <= 0x7FF) {
-        try list.append(allocator, 0xC0 | @as(u8, @intCast(cp >> 6)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        try list.append(allocator, 0xE0 | @as(u8, @intCast(cp >> 12)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast((cp >> 6) & 0x3F)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3F)));
-    } else {
-        try list.append(allocator, 0xF0 | @as(u8, @intCast(cp >> 18)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast((cp >> 12) & 0x3F)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast((cp >> 6) & 0x3F)));
-        try list.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3F)));
-    }
-}
-
-fn isDigit(c: u8) bool {
-    return c >= '0' and c <= '9';
-}
-
 fn parseI64Strict(lex: []const u8) !i64 {
     if (lex.len == 0) return error.InvalidNumber;
 
@@ -826,7 +804,7 @@ fn parseI64Strict(lex: []const u8) !i64 {
     var acc: u64 = 0;
     while (i < lex.len) : (i += 1) {
         const c = lex[i];
-        if (!isDigit(c)) return error.InvalidNumber;
+        if (!std.ascii.isDigit(c)) return error.InvalidNumber;
         const d: u64 = @as(u64, c - '0');
         if (acc > (limit - d) / 10) return error.NumberOutOfRange;
         acc = (acc * 10) + d;
@@ -1232,10 +1210,14 @@ pub fn StreamingWriter(comptime WriterType: type) type {
             }
         }
 
-        pub fn beginObject(self: *Self) Error!void {
+        pub fn beginObject(self: *Self) !void {
             try self.writeCommaIfNeeded();
             try self.inner.writeByte('{');
             self.depth += 1;
+            if (self.depth >= self.needs_comma.len) {
+                self.depth -= 1;
+                return error.MaxDepthExceeded;
+            }
             self.needs_comma[self.depth] = false;
         }
 
@@ -1244,10 +1226,14 @@ pub fn StreamingWriter(comptime WriterType: type) type {
             try self.inner.writeByte('}');
         }
 
-        pub fn beginArray(self: *Self) Error!void {
+        pub fn beginArray(self: *Self) !void {
             try self.writeCommaIfNeeded();
             try self.inner.writeByte('[');
             self.depth += 1;
+            if (self.depth >= self.needs_comma.len) {
+                self.depth -= 1;
+                return error.MaxDepthExceeded;
+            }
             self.needs_comma[self.depth] = false;
         }
 
@@ -1292,6 +1278,11 @@ pub fn StreamingWriter(comptime WriterType: type) type {
     };
 }
 
+/// Convenience constructor for StreamingWriter — avoids spelling out the writer type.
+pub fn streamingWriter(writer: anytype) StreamingWriter(@TypeOf(writer)) {
+    return StreamingWriter(@TypeOf(writer)).init(writer);
+}
+
 // ============================================================================
 // Section 11: writeAnyValue + writeStringEscaped helpers (private)
 // ============================================================================
@@ -1306,7 +1297,13 @@ fn writeStringEscaped(writer: anytype, s: []const u8) !void {
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            else => try writer.writeByte(c),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{@as(u16, c)});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
         };
         try writer.writeByte('"');
         return;
@@ -1316,18 +1313,40 @@ fn writeStringEscaped(writer: anytype, s: []const u8) !void {
     var i: usize = 0;
     var last: usize = 0;
     while (i < s.len) : (i += 1) {
-        const esc = switch (s[i]) {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            else => "",
-        };
-        if (esc.len == 0) continue;
-        if (i > last) try writer.writeAll(s[last..i]);
-        try writer.writeAll(esc);
-        last = i + 1;
+        switch (s[i]) {
+            '"' => {
+                if (i > last) try writer.writeAll(s[last..i]);
+                try writer.writeAll("\\\"");
+                last = i + 1;
+            },
+            '\\' => {
+                if (i > last) try writer.writeAll(s[last..i]);
+                try writer.writeAll("\\\\");
+                last = i + 1;
+            },
+            '\n' => {
+                if (i > last) try writer.writeAll(s[last..i]);
+                try writer.writeAll("\\n");
+                last = i + 1;
+            },
+            '\r' => {
+                if (i > last) try writer.writeAll(s[last..i]);
+                try writer.writeAll("\\r");
+                last = i + 1;
+            },
+            '\t' => {
+                if (i > last) try writer.writeAll(s[last..i]);
+                try writer.writeAll("\\t");
+                last = i + 1;
+            },
+            else => {
+                if (s[i] < 0x20) {
+                    if (i > last) try writer.writeAll(s[last..i]);
+                    try writer.print("\\u{x:0>4}", .{@as(u16, s[i])});
+                    last = i + 1;
+                }
+            },
+        }
     }
     if (last < s.len) try writer.writeAll(s[last..]);
     try writer.writeByte('"');
@@ -1916,4 +1935,24 @@ test "streaming_writer_escaping" {
 
     const result = fbs.getWritten();
     try std.testing.expectEqualStrings("{\"msg\":\"hello\\nworld\",\"path\":\"c:\\\\dir\",\"quote\":\"say \\\"hi\\\"\"}", result);
+}
+
+test "streaming_writer_field_after_nested" {
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    var sw = StreamingWriter(@TypeOf(fbs.writer())).init(fbs.writer());
+
+    try sw.beginObject();
+    try sw.field("id", "room1");
+    try sw.fieldKey("peers");
+    try sw.beginArray();
+    try sw.element("alice");
+    try sw.endArray();
+    try sw.field("count", @as(u32, 5));
+    try sw.endObject();
+
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"room1\",\"peers\":[\"alice\"],\"count\":5}",
+        fbs.getWritten(),
+    );
 }
