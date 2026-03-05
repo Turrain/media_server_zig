@@ -78,15 +78,36 @@ const Scanner = struct {
         return .{ .kind = kind, .start = start, .end = self.pos, .lexeme = self.input[start..self.pos] };
     }
 
-    fn scanKeyword(self: *Scanner, start: usize, suffix: []const u8, kind: TokenKind) !Token {
+    fn scanKeyword(self: *Scanner, start: usize, comptime suffix: []const u8, kind: TokenKind) !Token {
         if (self.pos + suffix.len > self.input.len) return error.UnexpectedEOF;
-        if (!std.mem.eql(u8, self.input[self.pos .. self.pos + suffix.len], suffix)) return error.InvalidToken;
+        const IntType = std.meta.Int(.unsigned, suffix.len * 8);
+        const expected = comptime std.mem.readInt(IntType, suffix[0..suffix.len], .little);
+        const actual = std.mem.readInt(IntType, self.input[self.pos..][0..suffix.len], .little);
+        if (actual != expected) return error.InvalidToken;
         self.pos += suffix.len;
         return .{ .kind = kind, .start = start, .end = self.pos, .lexeme = self.input[start..self.pos] };
     }
 
     fn scanStringStrict(self: *Scanner, start: usize) !Token {
         var i = self.pos;
+        // SIMD: scan 16 bytes at a time for quote, backslash, or control chars.
+        // Resolve exact hit position via @ctz to avoid re-scanning.
+        const lanes = 16;
+        const Vec = @Vector(lanes, u8);
+        while (i + lanes <= self.input.len) {
+            const chunk: Vec = self.input[i..][0..lanes].*;
+            const has_quote: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '"')));
+            const has_bs: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\\')));
+            const has_ctrl: @Vector(lanes, bool) = chunk < @as(Vec, @splat(@as(u8, 0x20)));
+            const any_special = has_quote | has_bs | has_ctrl;
+            if (@reduce(.Or, any_special)) {
+                const mask: u16 = @bitCast(@as(@Vector(lanes, u1), @intFromBool(any_special)));
+                i += @ctz(mask);
+                break;
+            }
+            i += lanes;
+        }
+        // Scalar tail — starts at exact first special char (or first unscanned byte).
         while (i < self.input.len) {
             const c = self.input[i];
             i += 1;
@@ -106,6 +127,23 @@ const Scanner = struct {
 
     fn scanStringFast(self: *Scanner, start: usize) !Token {
         var i = self.pos;
+        // SIMD: scan 16 bytes at a time for quote or backslash.
+        // Resolve exact hit position via @ctz to avoid re-scanning.
+        const lanes = 16;
+        const Vec = @Vector(lanes, u8);
+        while (i + lanes <= self.input.len) {
+            const chunk: Vec = self.input[i..][0..lanes].*;
+            const has_quote: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '"')));
+            const has_bs: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\\')));
+            const special = has_quote | has_bs;
+            if (@reduce(.Or, special)) {
+                const mask: u16 = @bitCast(@as(@Vector(lanes, u1), @intFromBool(special)));
+                i += @ctz(mask);
+                break;
+            }
+            i += lanes;
+        }
+        // Scalar tail
         while (i < self.input.len) {
             const c = self.input[i];
             i += 1;
@@ -162,6 +200,17 @@ const Scanner = struct {
 
     fn skipWhitespace(self: *Scanner) void {
         var i = self.pos;
+        const lanes = 16;
+        const Vec = @Vector(lanes, u8);
+        while (i + lanes <= self.input.len) {
+            const chunk: Vec = self.input[i..][0..lanes].*;
+            const is_sp: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, ' ')));
+            const is_nl: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\n')));
+            const is_cr: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\r')));
+            const is_tab: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\t')));
+            if (!@reduce(.And, is_sp | is_nl | is_cr | is_tab)) break;
+            i += lanes;
+        }
         while (i < self.input.len) {
             switch (self.input[i]) {
                 ' ', '\n', '\r', '\t' => i += 1,
@@ -209,11 +258,6 @@ pub const ParseOptions = struct {
     object_index_min_members: usize = 8,
 };
 
-pub const Number = struct {
-    i: ?i64,
-    f: f64,
-};
-
 pub const Member = struct {
     key: []const u8,
     value: *Value,
@@ -250,11 +294,12 @@ pub const Object = struct {
 pub const Value = union(enum) {
     null_,
     boolean: bool,
-    number: Number,
+    number_int: i64,
+    number_float: f64,
     number_raw: []const u8,
     string: []const u8,
     array: []const *Value,
-    object: Object,
+    object: *Object,
 
     pub fn asBool(self: *const Value) ?bool {
         return switch (self.*) {
@@ -272,7 +317,8 @@ pub const Value = union(enum) {
 
     pub fn asInt(self: *const Value) ?i64 {
         return switch (self.*) {
-            .number => |n| n.i,
+            .number_int => |i| i,
+            .number_float => null,
             .number_raw => |s| std.fmt.parseInt(i64, s, 10) catch null,
             else => null,
         };
@@ -280,7 +326,8 @@ pub const Value = union(enum) {
 
     pub fn asFloat(self: *const Value) ?f64 {
         return switch (self.*) {
-            .number => |n| n.f,
+            .number_int => |i| @floatFromInt(i),
+            .number_float => |f| f,
             .number_raw => |s| std.fmt.parseFloat(f64, s) catch null,
             else => null,
         };
@@ -335,6 +382,12 @@ pub const Document = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
 
+        // Pre-allocate arena capacity to fit ValueBlock + ObjectBlock + small slices in one page.
+        // For large inputs, use input length (which exceeds the block sizes).
+        const prealloc_min = @sizeOf(ValueBlock) + @sizeOf(ObjectBlock) + 2048;
+        _ = arena.allocator().alloc(u8, @max(in_bytes.len, prealloc_min)) catch {};
+        _ = arena.reset(.retain_capacity);
+
         var parser = Parser{
             .input = in_bytes,
             .pos = 0,
@@ -342,6 +395,7 @@ pub const Document = struct {
             .options = options,
             .depth = 0,
             .value_block = null,
+            .object_block = null,
         };
 
         const root = try parser.parseValue();
@@ -377,6 +431,7 @@ const Parser = struct {
     options: ParseOptions,
     depth: u32,
     value_block: ?*ValueBlock,
+    object_block: ?*ObjectBlock,
 
     fn eof(self: *const Parser) bool {
         return self.pos >= self.input.len;
@@ -392,8 +447,32 @@ const Parser = struct {
         return c;
     }
 
-    fn skipWhitespace(self: *Parser) void {
+    // Inline first-byte check: for compact JSON (no whitespace), returns immediately
+    // without entering the full scan. Only calls the slow path when whitespace is present.
+    inline fn skipWhitespace(self: *Parser) void {
+        if (self.pos < self.input.len) {
+            switch (self.input[self.pos]) {
+                ' ', '\n', '\r', '\t' => {},
+                else => return,
+            }
+        }
+        self.skipWhitespaceSlow();
+    }
+
+    fn skipWhitespaceSlow(self: *Parser) void {
         var i = self.pos;
+        // SIMD: skip 16 whitespace bytes at a time.
+        const lanes = 16;
+        const Vec = @Vector(lanes, u8);
+        while (i + lanes <= self.input.len) {
+            const chunk: Vec = self.input[i..][0..lanes].*;
+            const is_sp: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, ' ')));
+            const is_nl: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\n')));
+            const is_cr: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\r')));
+            const is_tab: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\t')));
+            if (!@reduce(.And, is_sp | is_nl | is_cr | is_tab)) break;
+            i += lanes;
+        }
         while (i < self.input.len) {
             switch (self.input[i]) {
                 ' ', '\n', '\r', '\t' => i += 1,
@@ -436,98 +515,89 @@ const Parser = struct {
 
     fn parseNumber(self: *Parser) anyerror!*Value {
         const start = self.pos;
+        const first = self.input[self.pos];
+        const negative = first == '-';
+        var i = self.pos + @as(usize, @intFromBool(negative));
+        if (i >= self.input.len) return error.ExpectedDigit;
+
+        // Fused scan+accumulate: build integer value while scanning digits.
+        var acc: u64 = 0;
+        var digit_count: usize = 0;
+        while (i < self.input.len and self.input[i] >= '0' and self.input[i] <= '9') {
+            acc = acc *% 10 +% @as(u64, self.input[i] - '0');
+            i += 1;
+            digit_count += 1;
+        }
+        if (digit_count == 0) return error.ExpectedDigit;
+        // Leading zero check: "0" is fine, "01" is not.
+        if (digit_count > 1 and self.input[i - digit_count] == '0') return error.InvalidNumber;
+
+        // Check for float suffix — also fuse fractional digit accumulation.
         var is_float = false;
+        var frac_digits: usize = 0;
+        var frac_acc: u64 = 0;
+        var has_exponent = false;
 
-        if (self.peek() == '-') {
-            _ = self.advance();
-            if (self.eof()) return error.ExpectedDigit;
-        }
-
-        if (self.peek() == '0') {
-            _ = self.advance();
-        } else {
-            try self.consumeDigits();
-        }
-
-        if (!self.eof() and self.peek() == '.') {
+        if (i < self.input.len and self.input[i] == '.') {
             is_float = true;
-            _ = self.advance();
-            try self.consumeDigits();
+            i += 1;
+            if (i >= self.input.len or self.input[i] < '0' or self.input[i] > '9') return error.ExpectedDigit;
+            // Accumulate fractional digits (wrapping multiply is safe; only used when total ≤ 18).
+            while (i < self.input.len and self.input[i] >= '0' and self.input[i] <= '9') {
+                frac_acc = frac_acc *% 10 +% @as(u64, self.input[i] - '0');
+                frac_digits += 1;
+                i += 1;
+            }
         }
-
-        if (!self.eof() and (self.peek() == 'e' or self.peek() == 'E')) {
+        if (i < self.input.len and (self.input[i] == 'e' or self.input[i] == 'E')) {
             is_float = true;
-            _ = self.advance();
-            if (!self.eof() and (self.peek() == '+' or self.peek() == '-')) _ = self.advance();
-            try self.consumeDigits();
+            has_exponent = true;
+            i += 1;
+            if (i < self.input.len and (self.input[i] == '+' or self.input[i] == '-')) i += 1;
+            if (i >= self.input.len or self.input[i] < '0' or self.input[i] > '9') return error.ExpectedDigit;
+            while (i < self.input.len and self.input[i] >= '0' and self.input[i] <= '9') i += 1;
         }
 
-        const slice = self.input[start..self.pos];
+        const slice = self.input[start..i];
+        self.pos = i;
+
         switch (self.options.number_mode) {
             .raw => return self.allocValue(.{ .number_raw = slice }),
             .i64 => {
                 if (is_float) return error.InvalidNumber;
                 const iv = try parseI64Strict(slice);
-                return self.allocValue(.{ .number = .{ .i = iv, .f = @floatFromInt(iv) } });
+                return self.allocValue(.{ .number_int = iv });
             },
             .f64 => {
-                const fv = try std.fmt.parseFloat(f64, slice);
-                return self.allocValue(.{ .number = .{ .i = null, .f = fv } });
+                const fv = try parseFloatFast(slice, negative, acc, digit_count, frac_acc, frac_digits, has_exponent);
+                return self.allocValue(.{ .number_float = fv });
             },
             .auto => {
-                if (!is_float) {
+                if (!is_float and digit_count <= 18) {
+                    // Fast path: fused accumulator already has the value.
+                    if (digit_count <= 9 or acc <= @as(u64, std.math.maxInt(i64))) {
+                        const iv: i64 = if (negative) -@as(i64, @intCast(acc)) else @as(i64, @intCast(acc));
+                        return self.allocValue(.{ .number_int = iv });
+                    }
                     if (parseI64Strict(slice)) |iv| {
-                        return self.allocValue(.{ .number = .{ .i = iv, .f = @floatFromInt(iv) } });
+                        return self.allocValue(.{ .number_int = iv });
                     } else |_| {
-                        const fv = try std.fmt.parseFloat(f64, slice);
-                        return self.allocValue(.{ .number = .{ .i = null, .f = fv } });
+                        const fv = try parseFloatFast(slice, negative, acc, digit_count, frac_acc, frac_digits, has_exponent);
+                        return self.allocValue(.{ .number_float = fv });
                     }
                 }
-                const fv = try std.fmt.parseFloat(f64, slice);
-                return self.allocValue(.{ .number = .{ .i = null, .f = fv } });
+                const fv = try parseFloatFast(slice, negative, acc, digit_count, frac_acc, frac_digits, has_exponent);
+                return self.allocValue(.{ .number_float = fv });
             },
         }
     }
 
     fn consumeDigits(self: *Parser) !void {
-        if (self.eof() or !std.ascii.isDigit(self.peek())) return error.ExpectedDigit;
-        _ = self.advance(); // consumed at least one digit
-        const remaining = self.input.len - self.pos;
-        if (remaining < 32) {
-            while (!self.eof() and std.ascii.isDigit(self.peek())) {
-                _ = self.advance();
-            }
-            return;
-        }
-        while (!self.eof() and std.ascii.isDigit(self.peek())) {
-            self.consumeDigitsSimd();
-            if (!self.eof() and std.ascii.isDigit(self.peek())) _ = self.advance();
-        }
-    }
-
-    // SIMD-accelerated digit scanner for long numeric runs.
-    fn consumeDigitsSimd(self: *Parser) void {
-        const lanes = 16;
-        const Vec = @Vector(lanes, u8);
-        while (self.pos + lanes <= self.input.len) {
-            var chunk: [lanes]u8 = undefined;
-            @memcpy(chunk[0..], self.input[self.pos .. self.pos + lanes]);
-            const v: Vec = chunk;
-            const ge0: @Vector(lanes, bool) = v >= @as(Vec, @splat('0'));
-            const le9: @Vector(lanes, bool) = v <= @as(Vec, @splat('9'));
-            const is_digit_vec: @Vector(lanes, bool) = ge0 & le9;
-            if (@reduce(.And, is_digit_vec)) {
-                self.pos += lanes;
-                continue;
-            }
-            for (chunk, 0..) |c, i| {
-                if (c < '0' or c > '9') {
-                    self.pos += i;
-                    return;
-                }
-            }
-            self.pos += lanes;
-        }
+        var i = self.pos;
+        if (i >= self.input.len or self.input[i] < '0' or self.input[i] > '9') return error.ExpectedDigit;
+        i += 1;
+        while (i < self.input.len and self.input[i] >= '0' and self.input[i] <= '9') i += 1;
+        self.pos = i;
     }
 
     fn parseStringValue(self: *Parser) anyerror!*Value {
@@ -541,6 +611,30 @@ const Parser = struct {
         const start = self.pos;
         var has_escape = false;
         var i = self.pos;
+        // SIMD: scan 16 bytes at a time for quote, backslash, or control chars.
+        // On hit, resolve exact position via @ctz; if it's a clean closing quote, return directly.
+        const lanes = 16;
+        const Vec = @Vector(lanes, u8);
+        while (i + lanes <= self.input.len) {
+            const chunk: Vec = self.input[i..][0..lanes].*;
+            const has_quote: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '"')));
+            const has_bs: @Vector(lanes, bool) = chunk == @as(Vec, @splat(@as(u8, '\\')));
+            const has_ctrl: @Vector(lanes, bool) = chunk < @as(Vec, @splat(@as(u8, 0x20)));
+            const special = has_quote | has_bs | has_ctrl;
+            if (@reduce(.Or, special)) {
+                const mask: u16 = @bitCast(@as(@Vector(lanes, u1), @intFromBool(special)));
+                i += @ctz(mask);
+                // Fast exit: if first special char is closing quote and no prior escapes, return slice directly.
+                if (self.input[i] == '"' and !has_escape) {
+                    self.pos = i + 1;
+                    if (self.options.string_mode == .slice_if_possible) return self.input[start..i];
+                    return self.unescapeString(self.input[start..i]);
+                }
+                break;
+            }
+            i += lanes;
+        }
+        // Scalar tail — starts at exact first special char position (or first unscanned byte).
         while (i < self.input.len) {
             const c = self.input[i];
             i += 1;
@@ -550,7 +644,11 @@ const Parser = struct {
                 if (!has_escape and self.options.string_mode == .slice_if_possible) return raw;
                 return self.unescapeString(raw);
             }
-            if (c == '\\') has_escape = true;
+            if (c == '\\') {
+                has_escape = true;
+                if (i < self.input.len) i += 1; // skip escaped char (e.g. \" inside string)
+                continue;
+            }
             if (c < 0x20) return error.InvalidString;
         }
         return error.UnexpectedEOF;
@@ -624,8 +722,6 @@ const Parser = struct {
 
     fn parseArray(self: *Parser) anyerror!*Value {
         _ = self.advance(); // '['
-
-        var list = std.ArrayListUnmanaged(*Value){};
         self.skipWhitespace();
 
         if (!self.eof() and self.peek() == ']') {
@@ -633,43 +729,61 @@ const Parser = struct {
             return self.allocValue(.{ .array = &[_]*Value{} });
         }
 
+        // Stack buffer for small arrays.
+        var stack_buf: [16]*Value = undefined;
+        var count: usize = 0;
+        var overflow: std.ArrayListUnmanaged(*Value) = .{};
+
         while (true) {
             const v = try self.parseValue();
-            try list.append(self.arena, v);
+            if (overflow.items.len > 0) {
+                try overflow.append(self.arena, v);
+            } else if (count < stack_buf.len) {
+                stack_buf[count] = v;
+                count += 1;
+            } else {
+                try overflow.ensureTotalCapacity(self.arena, count + 8);
+                overflow.appendSliceAssumeCapacity(stack_buf[0..count]);
+                try overflow.append(self.arena, v);
+            }
 
             self.skipWhitespace();
             if (self.eof()) return error.UnexpectedEOF;
-
-            if (self.peek() == ']') {
-                _ = self.advance();
-                break;
-            }
+            if (self.peek() == ']') { _ = self.advance(); break; }
             if (self.peek() != ',') return error.ExpectedComma;
             _ = self.advance();
         }
 
-        const slice = try list.toOwnedSlice(self.arena);
+        const slice = if (overflow.items.len > 0)
+            try overflow.toOwnedSlice(self.arena)
+        else blk: {
+            const s = try self.arena.alloc(*Value, count);
+            @memcpy(s, stack_buf[0..count]);
+            break :blk s;
+        };
         return self.allocValue(.{ .array = slice });
     }
 
     fn parseObject(self: *Parser) anyerror!*Value {
         _ = self.advance(); // '{'
-
-        var list = std.ArrayListUnmanaged(Member){};
         self.skipWhitespace();
+
+        if (!self.eof() and self.peek() == '}') {
+            _ = self.advance();
+            const obj = try self.allocObject(.{ .members = &[_]Member{}, .slots = &[_]u32{}, .mask = 0 });
+            return self.allocValue(.{ .object = obj });
+        }
+
+        // Stack buffer for small objects (covers ~95% of real-world JSON).
+        var stack_buf: [16]Member = undefined;
+        var count: usize = 0;
+        var overflow: std.ArrayListUnmanaged(Member) = .{};
 
         var key_index: std.StringHashMapUnmanaged(usize) = .empty;
         var key_index_enabled = false;
         defer key_index.deinit(self.arena);
 
-        if (!self.eof() and self.peek() == '}') {
-            _ = self.advance();
-            return self.allocValue(.{ .object = .{
-                .members = &[_]Member{},
-                .slots = &[_]u32{},
-                .mask = 0,
-            } });
-        }
+        const needs_dup_check = self.options.duplicate_keys == .@"error" or self.options.duplicate_keys == .first_wins;
 
         while (true) {
             self.skipWhitespace();
@@ -680,90 +794,134 @@ const Parser = struct {
             if (self.eof() or self.advance() != ':') return error.ExpectedColon;
 
             const value = try self.parseValue();
-            switch (self.options.duplicate_keys) {
-                .allow, .last_wins => try list.append(self.arena, .{ .key = key, .value = value }),
-                .@"error", .first_wins => {
-                    // For small objects linear scan is cheaper than hash map setup.
-                    if (!key_index_enabled and list.items.len >= 8) {
-                        key_index_enabled = true;
-                        for (list.items, 0..) |m, idx| {
-                            key_index.put(self.arena, m.key, idx) catch {};
-                        }
-                    }
+            const member = Member{ .key = key, .value = value };
 
-                    const found_index = if (key_index_enabled)
-                        key_index.get(key)
-                    else blk: {
-                        var idx_found: ?usize = null;
-                        for (list.items, 0..) |m, idx| {
-                            if (std.mem.eql(u8, m.key, key)) {
-                                idx_found = idx;
-                                break;
-                            }
-                        }
-                        break :blk idx_found;
-                    };
-                    if (found_index) |_| {
-                        switch (self.options.duplicate_keys) {
-                            .@"error" => return error.DuplicateKey,
-                            .first_wins => {},
-                            .last_wins, .allow => unreachable,
-                        }
-                    } else {
-                        const new_idx = list.items.len;
-                        try list.append(self.arena, .{ .key = key, .value = value });
-                        if (key_index_enabled) {
-                            try key_index.put(self.arena, key, new_idx);
-                        }
+            if (needs_dup_check) {
+                const current_len = if (overflow.items.len > 0) overflow.items.len else count;
+                if (!key_index_enabled and current_len >= 8) {
+                    key_index_enabled = true;
+                    const items = if (overflow.items.len > 0) overflow.items else stack_buf[0..count];
+                    for (items, 0..) |m, idx| {
+                        key_index.put(self.arena, m.key, idx) catch {};
                     }
-                },
+                }
+
+                const found_index = if (key_index_enabled)
+                    key_index.get(key)
+                else blk: {
+                    const items = if (overflow.items.len > 0) overflow.items else stack_buf[0..count];
+                    var idx_found: ?usize = null;
+                    for (items, 0..) |m, idx| {
+                        if (std.mem.eql(u8, m.key, key)) { idx_found = idx; break; }
+                    }
+                    break :blk idx_found;
+                };
+                if (found_index) |_| {
+                    switch (self.options.duplicate_keys) {
+                        .@"error" => return error.DuplicateKey,
+                        .first_wins => {},
+                        .last_wins, .allow => unreachable,
+                    }
+                } else {
+                    if (overflow.items.len > 0) {
+                        try overflow.append(self.arena, member);
+                    } else if (count < stack_buf.len) {
+                        stack_buf[count] = member;
+                        count += 1;
+                    } else {
+                        try overflow.ensureTotalCapacity(self.arena, count + 8);
+                        overflow.appendSliceAssumeCapacity(stack_buf[0..count]);
+                        try overflow.append(self.arena, member);
+                    }
+                    if (key_index_enabled) {
+                        const new_idx = if (overflow.items.len > 0) overflow.items.len - 1 else count - 1;
+                        try key_index.put(self.arena, key, new_idx);
+                    }
+                }
+            } else {
+                // allow / last_wins — just append
+                if (overflow.items.len > 0) {
+                    try overflow.append(self.arena, member);
+                } else if (count < stack_buf.len) {
+                    stack_buf[count] = member;
+                    count += 1;
+                } else {
+                    try overflow.ensureTotalCapacity(self.arena, count + 8);
+                    overflow.appendSliceAssumeCapacity(stack_buf[0..count]);
+                    try overflow.append(self.arena, member);
+                }
             }
 
             self.skipWhitespace();
             if (self.eof()) return error.UnexpectedEOF;
-
-            if (self.peek() == '}') {
-                _ = self.advance();
-                break;
-            }
+            if (self.peek() == '}') { _ = self.advance(); break; }
             if (self.peek() != ',') return error.ExpectedComma;
             _ = self.advance();
         }
 
-        const slice = try list.toOwnedSlice(self.arena);
+        // One final arena copy
+        const slice = if (overflow.items.len > 0)
+            try overflow.toOwnedSlice(self.arena)
+        else blk: {
+            const s = try self.arena.alloc(Member, count);
+            @memcpy(s, stack_buf[0..count]);
+            break :blk s;
+        };
+
         const index = if (slice.len >= self.options.object_index_min_members)
             try buildObjectIndex(self.arena, slice)
         else
             ObjectIndex{ .slots = &[_]u32{}, .mask = 0 };
-        return self.allocValue(.{ .object = .{
-            .members = slice,
-            .slots = index.slots,
-            .mask = index.mask,
-        } });
+        const obj = try self.allocObject(.{ .members = slice, .slots = index.slots, .mask = index.mask });
+        return self.allocValue(.{ .object = obj });
     }
 
-    fn consumeLiteral(self: *Parser, lit: []const u8) bool {
+    fn consumeLiteral(self: *Parser, comptime lit: []const u8) bool {
         if (self.input.len - self.pos < lit.len) return false;
-        if (!std.mem.eql(u8, self.input[self.pos..][0..lit.len], lit)) return false;
+        // Compare as integer — single instruction instead of byte-by-byte.
+        const IntType = std.meta.Int(.unsigned, lit.len * 8);
+        const expected = comptime std.mem.readInt(IntType, lit[0..lit.len], .little);
+        const actual = std.mem.readInt(IntType, self.input[self.pos..][0..lit.len], .little);
+        if (actual != expected) return false;
         self.pos += lit.len;
         return true;
     }
 
-    fn allocValue(self: *Parser, v: Value) !*Value {
-        if (self.value_block == null or self.value_block.?.used >= ValueBlock.capacity) {
-            const b = try self.arena.create(ValueBlock);
-            b.* = .{
-                .next = self.value_block,
-                .used = 0,
-                .items = undefined,
-            };
-            self.value_block = b;
-        }
-        const blk = self.value_block.?;
+    // Inline fast path: check block has room, store directly. Cold slow path allocates new block.
+    inline fn allocValue(self: *Parser, v: Value) !*Value {
+        const blk = self.value_block orelse return self.allocValueSlow(v);
+        if (blk.used >= ValueBlock.capacity) return self.allocValueSlow(v);
         const ptr = &blk.items[blk.used];
         blk.used += 1;
         ptr.* = v;
         return ptr;
+    }
+
+    fn allocValueSlow(self: *Parser, v: Value) !*Value {
+        const b = try self.arena.create(ValueBlock);
+        b.* = .{ .next = self.value_block, .used = 0, .items = undefined };
+        self.value_block = b;
+        b.items[0] = v;
+        b.used = 1;
+        return &b.items[0];
+    }
+
+    inline fn allocObject(self: *Parser, obj: Object) !*Object {
+        const blk = self.object_block orelse return self.allocObjectSlow(obj);
+        if (blk.used >= ObjectBlock.capacity) return self.allocObjectSlow(obj);
+        const ptr = &blk.items[blk.used];
+        blk.used += 1;
+        ptr.* = obj;
+        return ptr;
+    }
+
+    fn allocObjectSlow(self: *Parser, obj: Object) !*Object {
+        const b = try self.arena.create(ObjectBlock);
+        b.* = .{ .next = self.object_block, .used = 0, .items = undefined };
+        self.object_block = b;
+        b.items[0] = obj;
+        b.used = 1;
+        return &b.items[0];
     }
 };
 
@@ -773,6 +931,14 @@ const ValueBlock = struct {
     items: [capacity]Value,
 
     const capacity: u16 = 512;
+};
+
+const ObjectBlock = struct {
+    next: ?*ObjectBlock,
+    used: u16,
+    items: [capacity]Object,
+
+    const capacity: u16 = 128;
 };
 
 fn parseHex4(bytes: []const u8) !u21 {
@@ -787,6 +953,42 @@ fn parseHex4(bytes: []const u8) !u21 {
         };
     }
     return cp;
+}
+
+/// Fast float parser: uses pre-accumulated integer+fractional digits to avoid std.fmt.parseFloat
+/// for common decimal numbers (no exponent, ≤18 total significant digits).
+/// Falls back to std.fmt.parseFloat for edge cases.
+fn parseFloatFast(
+    slice: []const u8,
+    negative: bool,
+    int_acc: u64,
+    int_digits: usize,
+    frac_acc: u64,
+    frac_digits: usize,
+    has_exponent: bool,
+) !f64 {
+    // Fast path: simple decimal without exponent, total digits fit in u64 (≤18).
+    if (!has_exponent and int_digits + frac_digits <= 18 and frac_digits <= 18) {
+        var fv: f64 = @floatFromInt(int_acc);
+        if (frac_digits > 0) {
+            const frac_f: f64 = @floatFromInt(frac_acc);
+            fv += frac_f / pow10f64(frac_digits);
+        }
+        return if (negative) -fv else fv;
+    }
+    // Fallback: general-purpose parser.
+    return std.fmt.parseFloat(f64, slice);
+}
+
+const pow10_table = [_]f64{
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+};
+
+fn pow10f64(exp: usize) f64 {
+    if (exp < pow10_table.len) return pow10_table[exp];
+    // Should not happen with ≤18 frac digits, but handle gracefully.
+    return std.math.pow(f64, 10.0, @floatFromInt(exp));
 }
 
 fn parseI64Strict(lex: []const u8) !i64 {
@@ -890,6 +1092,24 @@ pub fn parse(allocator: std.mem.Allocator, input: []const u8, options: ParseOpti
     return Document.parse(allocator, input, options);
 }
 
+/// Parse JSON into a caller-managed arena — avoids creating/destroying an ArenaAllocator per parse.
+/// The caller owns the arena and is responsible for resetting/freeing it.
+/// Returns the root Value pointer (allocated in the provided arena).
+pub fn parseInto(arena: std.mem.Allocator, input: []const u8, options: ParseOptions) !*Value {
+    var parser = Parser{
+        .input = input,
+        .pos = 0,
+        .arena = arena,
+        .options = options,
+        .depth = 0,
+        .value_block = null,
+    };
+    const root = try parser.parseValue();
+    parser.skipWhitespace();
+    if (!parser.eof()) return error.TrailingCharacters;
+    return root;
+}
+
 // ============================================================================
 // Section 5: Body wrapper (public)
 // ============================================================================
@@ -904,7 +1124,7 @@ pub const Body = struct {
         if (doc.root.* != .object) return error.ExpectedJsonObject;
         return .{
             .doc = doc,
-            .obj = &doc.root.object,
+            .obj = doc.root.object,
         };
     }
 
@@ -1034,56 +1254,158 @@ fn snakeToCamelQuoted(comptime name: []const u8) []const u8 {
 
 /// Zero-allocation fast-path parser for flat JSON objects into a comptime-known struct.
 /// All struct fields must be optional with default null. Supported inner types: `[]const u8`, `u32`, `bool`.
+/// Uses direct byte scanning — no Scanner/Token overhead.
 pub fn parseFast(comptime T: type, input: []const u8) FastParseError!T {
     var out: T = .{};
-    var scanner = Scanner.init(input);
-    const first = scanner.next() catch return error.InvalidJson;
-    if (first.kind != .l_brace) return error.ExpectedObject;
-    var tok = scanner.next() catch return error.InvalidJson;
-    if (tok.kind == .r_brace) return out;
+    var pos: usize = 0;
+    const len = input.len;
+
+    // Skip to '{'
+    while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+    if (pos >= len or input[pos] != '{') return error.ExpectedObject;
+    pos += 1;
+
+    // Check empty object
+    while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+    if (pos < len and input[pos] == '}') return out;
 
     while (true) {
-        if (tok.kind != .string) return error.ExpectedKey;
-        if (std.mem.indexOfScalar(u8, tok.lexeme, '\\') != null) return error.FastPathUnsupported;
-        const key_lex = tok.lexeme;
-        tok = scanner.next() catch return error.InvalidJson;
-        if (tok.kind != .colon) return error.ExpectedColon;
-        const val_tok = scanner.next() catch return error.InvalidJson;
+        // --- Key ---
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len or input[pos] != '"') return error.ExpectedKey;
+        const key_start = pos;
+        pos += 1;
+        while (pos < len and input[pos] != '"') {
+            if (input[pos] == '\\') return error.FastPathUnsupported;
+            pos += 1;
+        }
+        if (pos >= len) return error.UnexpectedEof;
+        pos += 1; // skip closing "
+        const key_with_quotes = input[key_start..pos];
 
-        inline for (@typeInfo(T).@"struct".fields) |field| {
-            const json_key = comptime snakeToCamelQuoted(field.name);
-            if (std.mem.eql(u8, key_lex, json_key)) {
-                const Inner = @typeInfo(field.type).optional.child;
-                switch (@typeInfo(Inner)) {
-                    .pointer => {
-                        if (val_tok.kind != .string) return error.InvalidFieldType;
-                        @field(out, field.name) = try parseStringTokenFast(val_tok);
-                    },
-                    .int => {
-                        if (val_tok.kind != .number) return error.InvalidFieldType;
-                        @field(out, field.name) = try parseU32Token(val_tok.lexeme);
-                    },
-                    .bool => {
-                        @field(out, field.name) = try parseBoolToken(val_tok);
-                    },
-                    else => @compileError("parseFast: unsupported field type " ++ @typeName(Inner)),
+        // --- Colon ---
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len or input[pos] != ':') return error.ExpectedColon;
+        pos += 1;
+
+        // --- Value ---
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len) return error.UnexpectedEof;
+
+        const vb = input[pos];
+        if (vb == '"') {
+            // String value
+            pos += 1;
+            const str_start = pos;
+            while (pos < len and input[pos] != '"') {
+                if (input[pos] == '\\') return error.FastPathUnsupported;
+                pos += 1;
+            }
+            if (pos >= len) return error.UnexpectedEof;
+            const str_val = input[str_start..pos];
+            pos += 1;
+            inline for (@typeInfo(T).@"struct".fields) |field| {
+                const json_key = comptime snakeToCamelQuoted(field.name);
+                if (key_with_quotes.len == json_key.len and eqlComptime(key_with_quotes, json_key)) {
+                    const Inner = @typeInfo(field.type).optional.child;
+                    if (@typeInfo(Inner) == .pointer) @field(out, field.name) = str_val;
                 }
             }
-        }
+        } else if ((vb >= '0' and vb <= '9') or vb == '-') {
+            // Number value
+            const num_start = pos;
+            if (vb == '-') pos += 1;
+            while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1;
+            // Skip fractional/exponent parts
+            if (pos < len and input[pos] == '.') {
+                pos += 1;
+                while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1;
+            }
+            if (pos < len and (input[pos] == 'e' or input[pos] == 'E')) {
+                pos += 1;
+                if (pos < len and (input[pos] == '+' or input[pos] == '-')) pos += 1;
+                while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1;
+            }
+            const num_lex = input[num_start..pos];
+            inline for (@typeInfo(T).@"struct".fields) |field| {
+                const json_key = comptime snakeToCamelQuoted(field.name);
+                if (key_with_quotes.len == json_key.len and eqlComptime(key_with_quotes, json_key)) {
+                    const Inner = @typeInfo(field.type).optional.child;
+                    if (@typeInfo(Inner) == .int) @field(out, field.name) = try parseU32Token(num_lex);
+                }
+            }
+        } else if (vb == 't') {
+            if (pos + 4 > len) return error.InvalidJson;
+            pos += 4;
+            inline for (@typeInfo(T).@"struct".fields) |field| {
+                const json_key = comptime snakeToCamelQuoted(field.name);
+                if (key_with_quotes.len == json_key.len and eqlComptime(key_with_quotes, json_key)) {
+                    const Inner = @typeInfo(field.type).optional.child;
+                    if (@typeInfo(Inner) == .bool) @field(out, field.name) = true;
+                }
+            }
+        } else if (vb == 'f') {
+            if (pos + 5 > len) return error.InvalidJson;
+            pos += 5;
+            inline for (@typeInfo(T).@"struct".fields) |field| {
+                const json_key = comptime snakeToCamelQuoted(field.name);
+                if (key_with_quotes.len == json_key.len and eqlComptime(key_with_quotes, json_key)) {
+                    const Inner = @typeInfo(field.type).optional.child;
+                    if (@typeInfo(Inner) == .bool) @field(out, field.name) = false;
+                }
+            }
+        } else if (vb == 'n') {
+            if (pos + 4 > len) return error.InvalidJson;
+            pos += 4;
+        } else if (vb == '{' or vb == '[') {
+            // Skip nested value
+            var depth: usize = 1;
+            pos += 1;
+            while (pos < len and depth > 0) {
+                switch (input[pos]) {
+                    '{', '[' => depth += 1,
+                    '}', ']' => depth -= 1,
+                    '"' => {
+                        pos += 1;
+                        while (pos < len and input[pos] != '"') {
+                            if (input[pos] == '\\') pos += 1;
+                            pos += 1;
+                        }
+                    },
+                    else => {},
+                }
+                pos += 1;
+            }
+        } else return error.InvalidJson;
 
-        switch (val_tok.kind) {
-            .l_brace, .l_bracket => try skipNestedValue(&scanner, val_tok),
-            else => {},
-        }
-
-        tok = scanner.next() catch return error.InvalidJson;
-        switch (tok.kind) {
-            .comma => tok = scanner.next() catch return error.InvalidJson,
-            .r_brace => break,
-            else => return error.ExpectedCommaOrEnd,
-        }
+        // --- Separator ---
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len) return error.UnexpectedEof;
+        if (input[pos] == '}') break;
+        if (input[pos] != ',') return error.ExpectedCommaOrEnd;
+        pos += 1;
     }
     return out;
+}
+
+/// Comptime-optimized string comparison: uses integer compare for short strings.
+inline fn eqlComptime(a: []const u8, comptime b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (comptime b.len == 0) return true;
+    // Integer comparison for strings up to 8 bytes — single compare.
+    if (comptime b.len <= 8) {
+        const IntType = std.meta.Int(.unsigned, b.len * 8);
+        const expected = comptime std.mem.readInt(IntType, b[0..b.len], .little);
+        return std.mem.readInt(IntType, a[0..b.len], .little) == expected;
+    }
+    // Two u64 compares for strings 9-16 bytes.
+    if (comptime b.len <= 16) {
+        const lo_expected = comptime std.mem.readInt(u64, b[0..8], .little);
+        const hi_expected = comptime std.mem.readInt(u64, b[b.len - 8 ..][0..8], .little);
+        return std.mem.readInt(u64, a[0..8], .little) == lo_expected and
+            std.mem.readInt(u64, a[b.len - 8 ..][0..8], .little) == hi_expected;
+    }
+    return std.mem.eql(u8, a, b);
 }
 
 // ============================================================================
@@ -1111,7 +1433,7 @@ fn parseFields(input: []const u8, fields: []Field) FastParseError!void {
 }
 
 fn iterateTopLevelFields(input: []const u8, visitor: anytype) FastParseError!void {
-    var scanner = Scanner.init(input);
+    var scanner = Scanner.initFast(input);
     const first = scanner.next() catch return error.InvalidJson;
     if (first.kind != .l_brace) return error.ExpectedObject;
 
@@ -1187,8 +1509,8 @@ fn assignField(field: *Field, tok: Token) FastParseError!void {
 pub fn StreamingWriter(comptime WriterType: type) type {
     return struct {
         inner: WriterType,
-        depth: usize,
-        needs_comma: [64]bool,
+        depth: u6,
+        needs_comma: u64,
 
         const Self = @This();
         const Error = WriterType.Error;
@@ -1197,28 +1519,25 @@ pub fn StreamingWriter(comptime WriterType: type) type {
             return .{
                 .inner = writer,
                 .depth = 0,
-                .needs_comma = [_]bool{false} ** 64,
+                .needs_comma = 0,
             };
         }
 
-        fn writeCommaIfNeeded(self: *Self) Error!void {
-            if (self.depth > 0 and self.needs_comma[self.depth]) {
+        inline fn writeCommaIfNeeded(self: *Self) Error!void {
+            if (self.depth > 0 and (self.needs_comma & (@as(u64, 1) << self.depth) != 0)) {
                 try self.inner.writeByte(',');
             }
             if (self.depth > 0) {
-                self.needs_comma[self.depth] = true;
+                self.needs_comma |= @as(u64, 1) << self.depth;
             }
         }
 
         pub fn beginObject(self: *Self) !void {
             try self.writeCommaIfNeeded();
             try self.inner.writeByte('{');
+            if (self.depth >= 63) return error.MaxDepthExceeded;
             self.depth += 1;
-            if (self.depth >= self.needs_comma.len) {
-                self.depth -= 1;
-                return error.MaxDepthExceeded;
-            }
-            self.needs_comma[self.depth] = false;
+            self.needs_comma &= ~(@as(u64, 1) << self.depth);
         }
 
         pub fn endObject(self: *Self) Error!void {
@@ -1229,12 +1548,9 @@ pub fn StreamingWriter(comptime WriterType: type) type {
         pub fn beginArray(self: *Self) !void {
             try self.writeCommaIfNeeded();
             try self.inner.writeByte('[');
+            if (self.depth >= 63) return error.MaxDepthExceeded;
             self.depth += 1;
-            if (self.depth >= self.needs_comma.len) {
-                self.depth -= 1;
-                return error.MaxDepthExceeded;
-            }
-            self.needs_comma[self.depth] = false;
+            self.needs_comma &= ~(@as(u64, 1) << self.depth);
         }
 
         pub fn endArray(self: *Self) Error!void {
@@ -1251,16 +1567,13 @@ pub fn StreamingWriter(comptime WriterType: type) type {
         }
 
         /// Write just a key (for complex values - follow with beginObject/beginArray).
-        /// The next call (beginObject/beginArray) should not emit a comma since
-        /// it is the value part of this key-value pair.
         pub fn fieldKey(self: *Self, key: []const u8) Error!void {
             try self.writeCommaIfNeeded();
             try writeStringEscaped(self.inner, key);
             try self.inner.writeByte(':');
-            // Suppress the comma for the immediately following value
-            // (beginObject/beginArray/element) at this depth level.
+            // Suppress the comma for the immediately following value.
             if (self.depth > 0) {
-                self.needs_comma[self.depth] = false;
+                self.needs_comma &= ~(@as(u64, 1) << self.depth);
             }
         }
 
@@ -1287,76 +1600,95 @@ pub fn streamingWriter(writer: anytype) StreamingWriter(@TypeOf(writer)) {
 // Section 11: writeAnyValue + writeStringEscaped helpers (private)
 // ============================================================================
 
-fn writeStringEscaped(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
-    // Short strings are faster with a simple byte loop.
-    if (s.len <= 24) {
-        for (s) |c| switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => {
-                if (c < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{@as(u16, c)});
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
-        };
-        try writer.writeByte('"');
-        return;
+// Escape-sequence lookup table: 0 means no escape needed.
+const escape_lut: [256]u8 = blk: {
+    var lut = [_]u8{0} ** 256;
+    lut['"'] = '"';
+    lut['\\'] = '\\';
+    lut['\n'] = 'n';
+    lut['\r'] = 'r';
+    lut['\t'] = 't';
+    // Mark remaining control chars (0x00-0x1F) with 1 = needs \uXXXX
+    for (0..0x20) |i| {
+        if (lut[i] == 0) lut[i] = 1;
     }
+    break :blk lut;
+};
 
-    // For longer strings, write contiguous segments and escape only special bytes.
+fn writeStringEscaped(writer: anytype, s: []const u8) !void {
+    // Fast path: short clean strings — copy into stack buffer as "string" in one write.
+    if (s.len <= 62) {
+        var buf: [64]u8 = undefined;
+        buf[0] = '"';
+        for (s, 1..) |c, j| {
+            if (escape_lut[c] != 0) return writeStringEscapedSlow(writer, s);
+            buf[j] = c;
+        }
+        buf[s.len + 1] = '"';
+        return writer.writeAll(buf[0 .. s.len + 2]);
+    }
+    return writeStringEscapedSlow(writer, s);
+}
+
+fn writeStringEscapedSlow(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
     var i: usize = 0;
     var last: usize = 0;
     while (i < s.len) : (i += 1) {
-        switch (s[i]) {
-            '"' => {
-                if (i > last) try writer.writeAll(s[last..i]);
-                try writer.writeAll("\\\"");
-                last = i + 1;
-            },
-            '\\' => {
-                if (i > last) try writer.writeAll(s[last..i]);
-                try writer.writeAll("\\\\");
-                last = i + 1;
-            },
-            '\n' => {
-                if (i > last) try writer.writeAll(s[last..i]);
-                try writer.writeAll("\\n");
-                last = i + 1;
-            },
-            '\r' => {
-                if (i > last) try writer.writeAll(s[last..i]);
-                try writer.writeAll("\\r");
-                last = i + 1;
-            },
-            '\t' => {
-                if (i > last) try writer.writeAll(s[last..i]);
-                try writer.writeAll("\\t");
-                last = i + 1;
-            },
-            else => {
-                if (s[i] < 0x20) {
-                    if (i > last) try writer.writeAll(s[last..i]);
-                    try writer.print("\\u{x:0>4}", .{@as(u16, s[i])});
-                    last = i + 1;
-                }
-            },
+        const esc = escape_lut[s[i]];
+        if (esc == 0) continue;
+        if (i > last) try writer.writeAll(s[last..i]);
+        if (esc == 1) {
+            const hex = "0123456789abcdef";
+            const buf = [6]u8{ '\\', 'u', '0', '0', hex[s[i] >> 4], hex[s[i] & 0xf] };
+            try writer.writeAll(&buf);
+        } else {
+            const buf = [2]u8{ '\\', esc };
+            try writer.writeAll(&buf);
         }
+        last = i + 1;
     }
     if (last < s.len) try writer.writeAll(s[last..]);
     try writer.writeByte('"');
+}
+
+fn writeIntFast(writer: anytype, value: anytype) !void {
+    const T = @TypeOf(value);
+    const info = @typeInfo(T).int;
+    const is_signed = info.signedness == .signed;
+
+    if (is_signed and value < 0) {
+        try writer.writeByte('-');
+        // Handle min value: can't negate it as same signed type
+        const U = std.meta.Int(.unsigned, info.bits);
+        const abs: U = @intCast(-(value + 1));
+        try writeIntFast(writer, abs + 1);
+        return;
+    }
+
+    // Convert to u64 for uniform handling
+    const v: u64 = @intCast(value);
+    if (v < 10) {
+        try writer.writeByte(@as(u8, @intCast(v)) + '0');
+        return;
+    }
+
+    var buf: [20]u8 = undefined;
+    var pos: usize = buf.len;
+    var n = v;
+    while (n > 0) {
+        pos -= 1;
+        buf[pos] = @as(u8, @intCast(n % 10)) + '0';
+        n /= 10;
+    }
+    try writer.writeAll(buf[pos..]);
 }
 
 fn writeAnyValue(writer: anytype, value: anytype) !void {
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .bool => try writer.writeAll(if (value) "true" else "false"),
-        .int, .comptime_int => try writer.print("{d}", .{value}),
+        .int, .comptime_int => try writeIntFast(writer, value),
         .float, .comptime_float => try writer.print("{d}", .{value}),
         .pointer => |p| {
             if (p.size == .slice and p.child == u8) {
@@ -1399,13 +1731,28 @@ pub const StringifyOptions = struct {
     indent: usize = 0,
 };
 
+/// Write JSON directly to a writer — zero allocations.
+pub fn stringifyWriter(writer: anytype, value: anytype, options: StringifyOptions) !void {
+    try writeValueIndented(writer, value, options, 0);
+}
+
 pub fn stringify(allocator: std.mem.Allocator, value: anytype, options: StringifyOptions) ![]u8 {
-    var list: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer list.deinit(allocator);
-    // Most signaling JSON payloads are small; reserve upfront to avoid growth churn.
-    try list.ensureTotalCapacity(allocator, 256);
-    try writeValueIndented(list.writer(allocator), value, options, 0);
-    return list.toOwnedSlice(allocator);
+    // Fast path: try writing to a stack buffer first to avoid growable-list overhead.
+    var stack_buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&stack_buf);
+    if (writeValueIndented(fbs.writer(), value, options, 0)) {
+        const written = fbs.getWritten();
+        const result = try allocator.alloc(u8, written.len);
+        @memcpy(result, written);
+        return result;
+    } else |_| {
+        // Output exceeded 512 bytes — fall back to growable list.
+        var list: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer list.deinit(allocator);
+        try list.ensureTotalCapacity(allocator, 1024);
+        try writeValueIndented(list.writer(allocator), value, options, 0);
+        return list.toOwnedSlice(allocator);
+    }
 }
 
 // ============================================================================
@@ -1416,7 +1763,7 @@ fn writeValueIndented(writer: anytype, value: anytype, options: StringifyOptions
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .bool => try writer.writeAll(if (value) "true" else "false"),
-        .int, .comptime_int => try writer.print("{d}", .{value}),
+        .int, .comptime_int => try writeIntFast(writer, value),
         .float, .comptime_float => try writer.print("{d}", .{value}),
         .pointer => |p| {
             if (p.size == .slice and p.child == u8) {
@@ -1448,14 +1795,22 @@ fn writeValueIndented(writer: anytype, value: anytype, options: StringifyOptions
         .@"struct" => |s| {
             try writer.writeByte('{');
             inline for (s.fields, 0..) |f, i| {
-                if (i > 0) try writer.writeByte(',');
+                // Precompute key prefix at comptime: optional comma + "key":
+                const key_prefix = comptime blk: {
+                    var prefix: []const u8 = if (i > 0) ",\"" else "\"";
+                    prefix = prefix ++ f.name ++ "\":";
+                    break :blk prefix;
+                };
                 if (options.indent > 0) {
+                    // With indent: comma is in prefix, then newline+spaces+key+colon+space
+                    if (i > 0) try writer.writeByte(',');
                     try writer.writeByte('\n');
                     try writeIndent(writer, options.indent * (level + 1));
+                    try writer.writeAll(comptime "\"" ++ f.name ++ "\": ");
+                } else {
+                    // No indent: single writeAll for comma+key+colon
+                    try writer.writeAll(key_prefix);
                 }
-                try writeStringEscaped(writer, f.name);
-                try writer.writeByte(':');
-                if (options.indent > 0) try writer.writeByte(' ');
                 try writeValueIndented(writer, @field(value, f.name), options, level + 1);
             }
             if (options.indent > 0 and s.fields.len > 0) {
@@ -1468,18 +1823,13 @@ fn writeValueIndented(writer: anytype, value: anytype, options: StringifyOptions
     }
 }
 
+const spaces_64 = [_]u8{' '} ** 64;
+
 fn writeIndent(writer: anytype, n: usize) !void {
-    if (n <= 16) {
-        var i: usize = 0;
-        while (i < n) : (i += 1) try writer.writeByte(' ');
-        return;
-    }
-    var pad: [32]u8 = undefined;
-    @memset(&pad, ' ');
     var rem = n;
     while (rem > 0) {
-        const chunk = @min(rem, pad.len);
-        try writer.writeAll(pad[0..chunk]);
+        const chunk = @min(rem, spaces_64.len);
+        try writer.writeAll(spaces_64[0..chunk]);
         rem -= chunk;
     }
 }
@@ -1580,75 +1930,159 @@ fn canUseFastFlatStructDecode(comptime T: type) bool {
 
 fn decodeFlatStructFast(comptime T: type, allocator: std.mem.Allocator, input: []const u8) !?T {
     const s = @typeInfo(T).@"struct";
-    var fields: [s.fields.len]Field = undefined;
-    inline for (s.fields, 0..) |f, i| {
-        const ftype = baseFieldType(f.type);
-        fields[i] = .{
-            .key = f.name,
-            .typ = switch (@typeInfo(ftype)) {
-                .bool => .boolean,
-                .int => .u32, // gated by isFastFieldType
-                .pointer => .string, // gated by isFastFieldType
-                .@"enum" => .string, // gated by isFastFieldType
-                else => unreachable,
-            },
-        };
-    }
-
-    parseFields(input, fields[0..]) catch return null;
-
     var out: T = undefined;
-    inline for (s.fields, 0..) |f, i| {
-        if (fields[i].found) {
-            switch (@typeInfo(f.type)) {
-                .bool => @field(out, f.name) = fields[i].bool_value.?,
-                .int => @field(out, f.name) = @as(f.type, @intCast(fields[i].u32_value.?)),
-                .pointer => {
-                    const src = fields[i].string_value.?;
-                    const copy = try allocator.alloc(u8, src.len);
-                    @memcpy(copy, src);
-                    @field(out, f.name) = copy;
-                },
-                .@"enum" => {
-                    const s_val = fields[i].string_value.?;
-                    @field(out, f.name) = std.meta.stringToEnum(f.type, s_val) orelse return null;
-                },
-                .optional => |o| switch (@typeInfo(o.child)) {
-                    .bool => @field(out, f.name) = fields[i].bool_value.?,
-                    .int => @field(out, f.name) = @as(o.child, @intCast(fields[i].u32_value.?)),
-                    .pointer => {
-                        const src = fields[i].string_value.?;
-                        const copy = try allocator.alloc(u8, src.len);
-                        @memcpy(copy, src);
-                        @field(out, f.name) = copy;
-                    },
-                    .@"enum" => {
-                        const s_val = fields[i].string_value.?;
-                        const e_val = std.meta.stringToEnum(o.child, s_val) orelse return null;
-                        @field(out, f.name) = e_val;
-                    },
-                    else => unreachable,
-                },
-                else => unreachable,
-            }
-        } else {
+    var found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    // Track allocated strings so we can free on error.
+    var alloc_ptrs: [s.fields.len]?[]u8 = [_]?[]u8{null} ** s.fields.len;
+    errdefer for (alloc_ptrs) |p| if (p) |buf| allocator.free(buf);
+
+    // Direct byte scanning — no Scanner/Token/Field overhead.
+    var pos: usize = 0;
+    const len = input.len;
+
+    while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+    if (pos >= len or input[pos] != '{') return null;
+    pos += 1;
+
+    while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+    if (pos < len and input[pos] == '}') {
+        // Empty object — set defaults
+        inline for (s.fields, 0..) |f, i| {
+            _ = i;
             if (@typeInfo(f.type) == .optional) {
                 @field(out, f.name) = null;
             } else if (f.default_value_ptr) |d| {
                 @field(out, f.name) = @as(*const f.type, @ptrCast(@alignCast(d))).*;
-            } else {
-                return error.MissingField;
+            } else return error.MissingField;
+        }
+        return out;
+    }
+
+    while (true) {
+        // Key
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len or input[pos] != '"') return null;
+        pos += 1;
+        const key_start = pos;
+        while (pos < len and input[pos] != '"') {
+            if (input[pos] == '\\') return null; // bail to DOM path
+            pos += 1;
+        }
+        if (pos >= len) return null;
+        const key = input[key_start..pos];
+        pos += 1;
+
+        // Colon
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len or input[pos] != ':') return null;
+        pos += 1;
+
+        // Value
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len) return null;
+
+        const vb = input[pos];
+        if (vb == '"') {
+            pos += 1;
+            const str_start = pos;
+            while (pos < len and input[pos] != '"') {
+                if (input[pos] == '\\') return null;
+                pos += 1;
             }
+            if (pos >= len) return null;
+            const str_val = input[str_start..pos];
+            pos += 1;
+            inline for (s.fields, 0..) |f, fi| {
+                if (eqlComptime(key, f.name)) {
+                    const ft = @typeInfo(f.type);
+                    if (ft == .pointer or (ft == .optional and @typeInfo(ft.optional.child) == .pointer)) {
+                        // Free previous allocation for duplicate keys.
+                        if (alloc_ptrs[fi]) |prev| allocator.free(prev);
+                        const copy = try allocator.alloc(u8, str_val.len);
+                        @memcpy(copy, str_val);
+                        @field(out, f.name) = copy;
+                        alloc_ptrs[fi] = copy;
+                        found[fi] = true;
+                    } else if (ft == .@"enum" or (ft == .optional and @typeInfo(ft.optional.child) == .@"enum")) {
+                        const E = if (ft == .@"enum") f.type else ft.optional.child;
+                        const e_val = std.meta.stringToEnum(E, str_val) orelse return null;
+                        @field(out, f.name) = e_val;
+                        found[fi] = true;
+                    }
+                }
+            }
+        } else if ((vb >= '0' and vb <= '9') or vb == '-') {
+            const num_start = pos;
+            if (vb == '-') pos += 1;
+            while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1;
+            if (pos < len and input[pos] == '.') { pos += 1; while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1; }
+            if (pos < len and (input[pos] == 'e' or input[pos] == 'E')) { pos += 1; if (pos < len and (input[pos] == '+' or input[pos] == '-')) pos += 1; while (pos < len and input[pos] >= '0' and input[pos] <= '9') pos += 1; }
+            const num_lex = input[num_start..pos];
+            inline for (s.fields, 0..) |f, fi| {
+                if (eqlComptime(key, f.name)) {
+                    const ft = @typeInfo(f.type);
+                    if (ft == .int or (ft == .optional and @typeInfo(ft.optional.child) == .int)) {
+                        const IT = if (ft == .int) f.type else ft.optional.child;
+                        @field(out, f.name) = @as(IT, @intCast(parseU32Token(num_lex) catch return null));
+                        found[fi] = true;
+                    }
+                }
+            }
+        } else if (vb == 't') {
+            if (pos + 4 > len) return null;
+            pos += 4;
+            inline for (s.fields, 0..) |f, fi| {
+                if (eqlComptime(key, f.name)) {
+                    const ft = @typeInfo(f.type);
+                    if (ft == .bool or (ft == .optional and @typeInfo(ft.optional.child) == .bool)) {
+                        @field(out, f.name) = true;
+                        found[fi] = true;
+                    }
+                }
+            }
+        } else if (vb == 'f') {
+            if (pos + 5 > len) return null;
+            pos += 5;
+            inline for (s.fields, 0..) |f, fi| {
+                if (eqlComptime(key, f.name)) {
+                    const ft = @typeInfo(f.type);
+                    if (ft == .bool or (ft == .optional and @typeInfo(ft.optional.child) == .bool)) {
+                        @field(out, f.name) = false;
+                        found[fi] = true;
+                    }
+                }
+            }
+        } else if (vb == 'n') {
+            if (pos + 4 > len) return null;
+            pos += 4;
+        } else if (vb == '{' or vb == '[') {
+            // Nested value — bail to DOM path for flat-only fast decode.
+            return null;
+        } else return null;
+
+        // Separator
+        while (pos < len and (input[pos] == ' ' or input[pos] == '\t' or input[pos] == '\n' or input[pos] == '\r')) pos += 1;
+        if (pos >= len) return null;
+        if (input[pos] == '}') break;
+        if (input[pos] != ',') return null;
+        pos += 1;
+    }
+
+    // Fill defaults for unmatched fields
+    inline for (s.fields, 0..) |f, fi| {
+        if (!found[fi]) {
+            if (@typeInfo(f.type) == .optional) {
+                @field(out, f.name) = null;
+            } else if (f.default_value_ptr) |d| {
+                @field(out, f.name) = @as(*const f.type, @ptrCast(@alignCast(d))).*;
+            } else return error.MissingField;
         }
     }
     return out;
 }
 
 inline fn keyMatchesField(key: []const u8, comptime name: []const u8) bool {
-    if (key.len != name.len) return false;
-    if (name.len == 0) return true;
-    if (key[0] != name[0]) return false;
-    return std.mem.eql(u8, key, name);
+    return eqlComptime(key, name);
 }
 
 fn baseFieldType(comptime T: type) type {
@@ -1704,6 +2138,14 @@ test "json_parser_escape" {
     defer doc.deinit();
     const s = doc.root.object.get("s").?.asString().?;
     try std.testing.expectEqualStrings("a\nA", s);
+}
+
+test "json_parser_escaped_quote_in_string" {
+    // Escaped quotes inside strings: \"hello\" should parse as the string: "hello"
+    var doc = try Document.parse(std.testing.allocator, "{\"s\":\"he said \\\"hello\\\"\"}", .{});
+    defer doc.deinit();
+    const s = doc.root.object.get("s").?.asString().?;
+    try std.testing.expectEqualStrings("he said \"hello\"", s);
 }
 
 test "json_parser_duplicate_policy" {
